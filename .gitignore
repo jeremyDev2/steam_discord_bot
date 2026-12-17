@@ -1,0 +1,12 @@
+# Secrets — never commit a real .env
+.env
+.env.*
+!.env.example
+
+# Bot state (state.json and temp files live here)
+/data/
+
+# Local build artifacts and test output
+/steam-bot
+coverage.out
+*.log
