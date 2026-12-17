@@ -86,6 +86,9 @@ func run(logger *slog.Logger) error {
 	//    /refresh-catalog is real as of ticket 02: it runs the
 	//    shared pipeline (SteamSpy catalog -> appdetails price
 	//    scan -> persisted state) behind the default base URLs.
+	//    /digest is real as of ticket 03: same scan, then the
+	//    digest engine's selection/format/chunk rules, posted to
+	//    the configured channel through the sender adapter.
 	steamSpy := catalog.NewClient("")
 	steamSpy.HTTP.Logger = logger
 	steamClient := steam.NewClient("")
@@ -94,6 +97,7 @@ func run(logger *slog.Logger) error {
 
 	b := bot.New(cfg.OwnerUserID, bot.NewDiscordResponder(session), logger)
 	b.Register("refresh-catalog", scanService.RefreshCatalogHandler())
+	b.Register("digest", scanService.DigestHandler(bot.NewDiscordSender(session), cfg.ChannelID))
 	session.AddHandler(b.Handle)
 
 	// 5. Register the slash commands once the gateway says Ready:
