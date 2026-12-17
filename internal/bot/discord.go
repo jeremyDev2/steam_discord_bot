@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -52,6 +53,41 @@ func (r discordResponder) EditEphemeralReply(interaction *discordgo.Interaction,
 	_, err := r.session.InteractionResponseEdit(interaction, &discordgo.WebhookEdit{
 		Content: &content,
 	})
+	return err
+}
+
+// MessageSender posts a plain-text message to a Discord channel.
+// This is the one deliberate interface in the design (SPEC.md
+// §5.3): production code talks to the real Discord API through the
+// adapter below, while the digest pipeline and its tests depend
+// only on this tiny seam — tests substitute a fake that records
+// messages instead of calling Discord.
+//
+// Note the difference from Responder: a digest message is a normal
+// channel message, not an interaction reply, so it persists in the
+// channel for everyone to see.
+type MessageSender interface {
+	SendMessage(channelID, content string) error
+}
+
+// discordSender is the production MessageSender, backed directly
+// by a discordgo session.
+type discordSender struct {
+	session *discordgo.Session
+}
+
+// NewDiscordSender wraps a discordgo session as a MessageSender.
+func NewDiscordSender(session *discordgo.Session) MessageSender {
+	return &discordSender{session: session}
+}
+
+// SendMessage posts content as a plain-text message (never an
+// embed) to the given channel.
+func (s *discordSender) SendMessage(channelID, content string) error {
+	if s.session == nil {
+		return fmt.Errorf("bot: Discord session is required to send a message")
+	}
+	_, err := s.session.ChannelMessageSend(channelID, content)
 	return err
 }
 
