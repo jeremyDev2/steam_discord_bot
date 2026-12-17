@@ -1,0 +1,155 @@
+// Package steam fetches price/discount data from the official
+// Steam store appdetails API (SPEC.md §4.4). No scraping anywhere:
+// if the official API covers the data, scraping is never used.
+//
+// One request carries one app in one store region (cc=ua or cc=us).
+// The pipeline fetches cc=ua first for every catalog game and only
+// asks cc=us for games that are actually discounted, which halves
+// the request count for the (usually many) non-discounted games.
+package steam
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
+)
+
+// DefaultBaseURL is the real Steam store API host. Tests point a
+// Client at an httptest server instead (see NewClient).
+const DefaultBaseURL = "https://store.steampowered.com"
+
+// Store regions this bot reads. Prices are always Steam's own
+// final_formatted strings, used verbatim — never reformatted here.
+const (
+	RegionUA = "ua"
+	RegionUS = "us"
+)
+
+// PriceOverview is the price_overview object of an appdetails
+// response. Only the fields the bot needs are decoded; the API
+// sends many more, which the decoder ignores.
+type PriceOverview struct {
+	Initial          int    `json:"initial"`
+	Final            int    `json:"final"`
+	InitialFormatted string `json:"initial_formatted"`
+	// FinalFormatted is Steam's own display string for the final
+	// price in the requested region (e.g. "249 ₴" / "$5.99"). It is
+	// trimmed of surrounding whitespace when fetched.
+	FinalFormatted  string `json:"final_formatted"`
+	DiscountPercent int    `json:"discount_percent"`
+}
+
+// AppDetails is the data object of a successful appdetails entry:
+// the fields that decide whether an app is a paid base game and
+// what it currently costs.
+type AppDetails struct {
+	Type   string         `json:"type"`
+	Name   string         `json:"name"`
+	IsFree bool           `json:"is_free"`
+	Price  *PriceOverview `json:"price_overview"`
+	AppID  int            `json:"steam_appid"`
+}
+
+// IsPaidBaseGame reports whether d is a paid base game: type
+// exactly "game" (excluding DLC, demos, bundles, soundtracks, …)
+// and not free-to-play. This is qualification rule 1+2 of
+// SPEC.md §4.4, applied to every catalog game during a scan.
+func (d *AppDetails) IsPaidBaseGame() bool {
+	return d != nil && d.Type == "game" && !d.IsFree
+}
+
+// DiscountPercent returns the current discount for a paid base
+// game, or 0 otherwise: no price overview (free apps and some
+// unpriced entries have none), or an excluded type/free app. The
+// qualification is folded in here deliberately, as defence in
+// depth — an excluded app (say, discounted DLC) can never be
+// mistaken for a discounted game by any caller, even one that
+// forgets to check IsPaidBaseGame first. Any percent above 0
+// qualifies later; 0 never does.
+func (d *AppDetails) DiscountPercent() int {
+	if !d.IsPaidBaseGame() || d.Price == nil {
+		return 0
+	}
+	return d.Price.DiscountPercent
+}
+
+// IsDiscounted reports whether d currently has discount_percent > 0.
+func (d *AppDetails) IsDiscounted() bool { return d.DiscountPercent() > 0 }
+
+// appDetailsEntry is one app's entry in the appdetails response,
+// keyed by app ID: {"570": {"success": true, "data": {...}}}.
+type appDetailsEntry struct {
+	Success bool        `json:"success"`
+	Data    *AppDetails `json:"data"`
+}
+
+// Client fetches appdetails for one app/region at a time.
+type Client struct {
+	// HTTP performs the (throttled, retrying) requests. Tests build
+	// clients whose HTTP points at a fake server.
+	HTTP *httpclient.Client
+}
+
+// NewClient creates a Steam client for baseURL. An empty baseURL
+// selects DefaultBaseURL. Pass an httptest server URL in tests to
+// run fully offline.
+func NewClient(baseURL string) *Client {
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	return &Client{HTTP: httpclient.New(baseURL)}
+}
+
+// NewClientWithHTTP wraps an existing httpclient (for example one
+// with a custom logger or delays).
+func NewClientWithHTTP(h *httpclient.Client) *Client {
+	return &Client{HTTP: h}
+}
+
+// FetchAppDetails returns the appdetails entry for appID in store
+// region cc ("ua" or "us"), in English.
+//
+// A missing entry, success:false, or a missing data object is an
+// error, not a silent skip (SPEC.md §4.4): a scan that cannot see a
+// game must fail loudly rather than lose it silently. Callers who
+// only want type/price qualification use IsPaidBaseGame and friends
+// on the returned value. final_formatted strings are trimmed here
+// so every later consumer sees clean display prices.
+func (c *Client) FetchAppDetails(ctx context.Context, appID int, cc string) (*AppDetails, error) {
+	if c.HTTP == nil {
+		return nil, fmt.Errorf("steam: HTTP client is required")
+	}
+	if appID <= 0 {
+		return nil, fmt.Errorf("steam: app ID must be positive, got %d", appID)
+	}
+	cc = strings.ToLower(strings.TrimSpace(cc))
+	if cc == "" {
+		return nil, fmt.Errorf("steam: store region (cc) is required")
+	}
+	query := url.Values{
+		"appids": {strconv.Itoa(appID)},
+		"cc":     {cc},
+		"l":      {"en"},
+	}
+	var raw map[string]appDetailsEntry
+	if err := c.HTTP.GetJSON(ctx, "/api/appdetails", query, &raw); err != nil {
+		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): %w", appID, cc, err)
+	}
+	entry, ok := raw[strconv.Itoa(appID)]
+	if !ok {
+		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): no entry in response", appID, cc)
+	}
+	if !entry.Success || entry.Data == nil {
+		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): success=false or missing data", appID, cc)
+	}
+	d := entry.Data
+	if d.Price != nil {
+		d.Price.FinalFormatted = strings.TrimSpace(d.Price.FinalFormatted)
+		d.Price.InitialFormatted = strings.TrimSpace(d.Price.InitialFormatted)
+	}
+	return d, nil
+}

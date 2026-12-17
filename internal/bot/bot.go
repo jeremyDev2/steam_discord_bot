@@ -66,6 +66,19 @@ type Responder interface {
 	RespondEphemeral(interaction *discordgo.Interaction, content string) error
 }
 
+// DeferredResponder is the optional slow-command companion to
+// Responder: acknowledge the interaction ephemerally right away,
+// then edit that first reply once the slow work is done. Discord
+// requires any first response within ~3 seconds, while a catalog
+// refresh or price scan can take far longer — deferring is what
+// lets those commands reply at all (SPEC.md §4.8). A Responder
+// that does not implement this interface simply keeps the old
+// respond-after-the-work behaviour, which is fine in tests.
+type DeferredResponder interface {
+	DeferEphemeral(interaction *discordgo.Interaction) error
+	EditEphemeralReply(interaction *discordgo.Interaction, content string) error
+}
+
 // Bot dispatches slash commands to handlers, enforcing owner-only use.
 type Bot struct {
 	ownerID   string
