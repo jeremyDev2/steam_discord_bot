@@ -67,6 +67,9 @@ type CommandAPI interface {
 // same four commands. applicationID is the bot's application ID;
 // discordgo examples pass s.State.User.ID (the bot user ID from the
 // Ready event) for global registration, and main follows suit.
+// Note: Discord can take a while (up to an hour) to propagate new
+// global commands to every server — if /help does not appear
+// immediately after a first run, that delay is normal.
 func RegisterCommands(api CommandAPI, applicationID string) error {
 	if applicationID == "" {
 		return fmt.Errorf("application ID is required to register commands")
