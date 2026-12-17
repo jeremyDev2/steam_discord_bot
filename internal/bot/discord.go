@@ -29,6 +29,45 @@ func (r discordResponder) RespondEphemeral(interaction *discordgo.Interaction, c
 	})
 }
 
+// DeferEphemeral acknowledges the interaction ephemerally without
+// content yet (DeferredChannelMessageWithSource = Discord's
+// "thinking…" state, owned by the invoking user because the
+// ephemeral flag is set). The real reply arrives later via
+// EditEphemeralReply. This must happen within Discord's ~3 second
+// first-response window — Handle calls it before Dispatch for
+// slow commands.
+func (r discordResponder) DeferEphemeral(interaction *discordgo.Interaction) error {
+	return r.session.InteractionRespond(interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Flags: discordgo.MessageFlagsEphemeral,
+		},
+	})
+}
+
+// EditEphemeralReply replaces the deferred first reply with the
+// final content. InteractionResponseEdit edits the "@original"
+// interaction message, which is exactly the deferred placeholder.
+func (r discordResponder) EditEphemeralReply(interaction *discordgo.Interaction, content string) error {
+	_, err := r.session.InteractionResponseEdit(interaction, &discordgo.WebhookEdit{
+		Content: &content,
+	})
+	return err
+}
+
+// slowCommands are the commands whose handlers do network scans
+// that can far outlast Discord's first-response window. They get a
+// deferred ephemeral acknowledgement; fast commands (/help) reply
+// directly.
+func isSlowCommand(command string) bool {
+	switch command {
+	case "digest", "rescan", "refresh-catalog":
+		return true
+	default:
+		return false
+	}
+}
+
 // Handle is the discordgo event handler registered with
 // session.AddHandler. Its signature must match discordgo's handler
 // convention; the session argument is unused because the Responder
@@ -56,6 +95,24 @@ func (b *Bot) handleInteraction(ctx context.Context, i *discordgo.InteractionCre
 		return
 	}
 
+	// Slow commands (scans) must be acknowledged within Discord's
+	// ~3 second window, before any work happens: defer ephemerally
+	// first, then edit that reply with the outcome below. If the
+	// Responder cannot defer (a test fake), fall back to replying
+	// after Dispatch exactly as before.
+	deferred := false
+	var deferredResponder DeferredResponder
+	if b.responder != nil && isSlowCommand(data.Name) {
+		if dr, ok := b.responder.(DeferredResponder); ok {
+			if err := dr.DeferEphemeral(i.Interaction); err != nil {
+				b.logger.Error("failed to defer interaction reply",
+					"command", data.Name, "error", err)
+			} else {
+				deferred, deferredResponder = true, dr
+			}
+		}
+	}
+
 	reply, _ := b.Dispatch(ctx, Request{
 		UserID:      interactionUserID(i.Interaction),
 		Command:     data.Name,
@@ -66,6 +123,13 @@ func (b *Bot) handleInteraction(ctx context.Context, i *discordgo.InteractionCre
 	if b.responder == nil {
 		b.logger.Error("no responder configured; cannot reply to interaction",
 			"command", data.Name)
+		return
+	}
+	if deferred {
+		if err := deferredResponder.EditEphemeralReply(i.Interaction, reply); err != nil {
+			b.logger.Error("failed to edit deferred interaction reply",
+				"command", data.Name, "error", err)
+		}
 		return
 	}
 	if err := b.responder.RespondEphemeral(i.Interaction, reply); err != nil {

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	// Embeds the IANA timezone database into the binary, so
@@ -23,7 +24,11 @@ import (
 	"github.com/bwmarrin/discordgo"
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/bot"
+	"github.com/jeremyDev2/steam_discord_bot/internal/catalog"
 	"github.com/jeremyDev2/steam_discord_bot/internal/config"
+	"github.com/jeremyDev2/steam_discord_bot/internal/pipeline"
+	"github.com/jeremyDev2/steam_discord_bot/internal/state"
+	"github.com/jeremyDev2/steam_discord_bot/internal/steam"
 )
 
 func main() {
@@ -44,13 +49,24 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	// 2. Make sure the data directory exists and is writable early.
-	//    Later tickets store state.json in it; creating it now turns
-	//    a bad path into a clear startup error instead of a crash
-	//    during the first scan.
+	// 2. Make sure the data directory exists and is writable early,
+	//    turning a bad path into a clear startup error instead of a
+	//    crash during the first scan.
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		return fmt.Errorf("create data directory %q: %w", cfg.DataDir, err)
 	}
+
+	// 2b. Load persisted state (catalog + last-reported discounts)
+	//     from <DATA_DIR>/state.json. A missing file is a normal
+	//     first run; a corrupt file fails fast here, before we
+	//     connect to Discord, rather than silently resetting the
+	//     reporting history (SPEC.md §4.7).
+	store, err := state.NewStore(filepath.Join(cfg.DataDir, state.FileName))
+	if err != nil {
+		return fmt.Errorf("load state: %w", err)
+	}
+	logger.Info("state loaded",
+		"path", store.Path, "catalog_games", len(store.Snapshot().Catalog))
 
 	// 3. Discord session. The gateway connection is required: only
 	//    it can deliver slash-command interactions — a REST-only
@@ -67,7 +83,17 @@ func run(logger *slog.Logger) error {
 	// 4. Handlers. bot.New wires /help for real and safe stubs for
 	//    the commands later tickets build; they slot in via
 	//    b.Register(...) without touching this wiring's shape.
+	//    /refresh-catalog is real as of ticket 02: it runs the
+	//    shared pipeline (SteamSpy catalog -> appdetails price
+	//    scan -> persisted state) behind the default base URLs.
+	steamSpy := catalog.NewClient("")
+	steamSpy.HTTP.Logger = logger
+	steamClient := steam.NewClient("")
+	steamClient.HTTP.Logger = logger
+	scanService := pipeline.New(steamSpy, steamClient, store, logger)
+
 	b := bot.New(cfg.OwnerUserID, bot.NewDiscordResponder(session), logger)
+	b.Register("refresh-catalog", scanService.RefreshCatalogHandler())
 	session.AddHandler(b.Handle)
 
 	// 5. Register the slash commands once the gateway says Ready:
