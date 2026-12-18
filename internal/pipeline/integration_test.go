@@ -105,6 +105,8 @@ func fastHTTP(baseURL string) *httpclient.Client {
 	h.MinInterval = 0
 	h.InitialBackoff = time.Millisecond
 	h.MaxBackoff = 5 * time.Millisecond
+	h.RateLimitInitialBackoff = time.Millisecond
+	h.RateLimitMaxBackoff = 5 * time.Millisecond
 	h.MaxRetries = 1
 	h.Logger = discardLogger()
 	return h

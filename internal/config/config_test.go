@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,9 @@ func TestParseValidMinimalAppliesDefaults(t *testing.T) {
 	assert.Equal(t, "Europe/Kyiv", cfg.Timezone)
 	assert.Equal(t, 100, cfg.ScanLimit, "SCAN_LIMIT defaults to the first 100 catalog games")
 	assert.Equal(t, config.DefaultScanLimit, cfg.ScanLimit)
+	assert.Equal(t, config.DefaultAppDetailsMinInterval, cfg.AppDetailsMinInterval,
+		"APPDETAILS_MIN_INTERVAL defaults to the conservative pacing")
+	assert.Equal(t, 2*time.Second, cfg.AppDetailsMinInterval)
 	require.NotNil(t, cfg.Location)
 	assert.Equal(t, "Europe/Kyiv", cfg.Location.String())
 }
@@ -45,6 +49,7 @@ func TestParseValidExplicitOptionalValues(t *testing.T) {
 	env["DATA_DIR"] = "/var/lib/steam-bot"
 	env["TIMEZONE"] = "UTC"
 	env["SCAN_LIMIT"] = "250"
+	env["APPDETAILS_MIN_INTERVAL"] = "500ms"
 
 	cfg, err := config.Parse(getenvFrom(env))
 	require.NoError(t, err)
@@ -54,6 +59,32 @@ func TestParseValidExplicitOptionalValues(t *testing.T) {
 	require.NotNil(t, cfg.Location)
 	assert.Equal(t, "UTC", cfg.Location.String())
 	assert.Equal(t, 250, cfg.ScanLimit)
+	assert.Equal(t, 500*time.Millisecond, cfg.AppDetailsMinInterval)
+}
+
+func TestParseAppDetailsMinIntervalValidation(t *testing.T) {
+	// Garbage, unit-less numbers, zero and negatives are rejected:
+	// each would silently disable or break the pacing that keeps
+	// scans under Steam's appdetails rate limit.
+	for _, value := range []string{"abc", "100", "0", "0s", "-1s", "10.5", "1 second"} {
+		t.Run(value, func(t *testing.T) {
+			env := validEnv()
+			env["APPDETAILS_MIN_INTERVAL"] = value
+
+			_, err := config.Parse(getenvFrom(env))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "APPDETAILS_MIN_INTERVAL",
+				"the error must name the offending variable")
+		})
+	}
+
+	// Whitespace around a valid value is trimmed, like every
+	// other variable Parse reads.
+	env := validEnv()
+	env["APPDETAILS_MIN_INTERVAL"] = " 3s "
+	cfg, err := config.Parse(getenvFrom(env))
+	require.NoError(t, err)
+	assert.Equal(t, 3*time.Second, cfg.AppDetailsMinInterval)
 }
 
 func TestParseScanLimitValidation(t *testing.T) {

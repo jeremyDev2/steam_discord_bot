@@ -6,6 +6,10 @@
 // The pipeline fetches cc=ua first for every catalog game and only
 // asks cc=us for games that are actually discounted, which halves
 // the request count for the (usually many) non-discounted games.
+// Every request — primary region, discounted-game second region,
+// and cc=ua → cc=us fallback alike — goes through the one shared
+// HTTP client, so all of them obey the same pacing and the same
+// 429 cooldown (see DefaultMinInterval).
 package steam
 
 import (
@@ -15,6 +19,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 )
@@ -37,6 +42,22 @@ func IsUnavailable(err error) bool { return errors.Is(err, ErrUnavailable) }
 // DefaultBaseURL is the real Steam store API host. Tests point a
 // Client at an httptest server instead (see NewClient).
 const DefaultBaseURL = "https://store.steampowered.com"
+
+// DefaultMinInterval is the default minimum spacing between the
+// start of two appdetails requests. It is deliberately
+// conservative: Steam publishes no appdetails rate limit, but
+// operators commonly report roughly 200 requests per 5 minutes
+// per IP being throttled with HTTP 429 — and repeated owner scans
+// at the old 100 ms spacing blew straight past it. At 2 seconds,
+// even a back-to-back pair of scans (and every cc=ua → cc=us or
+// fallback call, which all share this one HTTP client) sustains
+// at most ~150 requests per 5 minutes, under that reported limit
+// with headroom. A 100-game scan at the default SCAN_LIMIT takes
+// a few minutes; that is the accepted price of not being
+// rate-limited mid-scan. main overrides this from
+// APPDETAILS_MIN_INTERVAL (config.DefaultAppDetailsMinInterval,
+// the same 2s unless the operator tunes it).
+const DefaultMinInterval = 2 * time.Second
 
 // Store regions this bot reads. Prices are always Steam's own
 // final_formatted strings, used verbatim — never reformatted here.
@@ -112,16 +133,24 @@ type Client struct {
 
 // NewClient creates a Steam client for baseURL. An empty baseURL
 // selects DefaultBaseURL. Pass an httptest server URL in tests to
-// run fully offline.
+// run fully offline. The HTTP client carries the appdetails
+// pacing above (one shared throttle and 429 cooldown, so cc=ua,
+// cc=us and fallback calls are all spaced by the same policy)
+// plus the httpclient package's long 429 backoff defaults.
 func NewClient(baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
-	return &Client{HTTP: httpclient.New(baseURL)}
+	h := httpclient.New(baseURL)
+	h.MinInterval = DefaultMinInterval
+	return &Client{HTTP: h}
 }
 
 // NewClientWithHTTP wraps an existing httpclient (for example one
-// with a custom logger or delays).
+// with a custom logger or delays). The caller owns the pacing on
+// the supplied client — production wiring goes through NewClient
+// (and then APPDETAILS_MIN_INTERVAL in main); tests supply fast
+// delays here so the suite stays quick.
 func NewClientWithHTTP(h *httpclient.Client) *Client {
 	return &Client{HTTP: h}
 }

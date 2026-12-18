@@ -113,6 +113,15 @@ func run(logger *slog.Logger) error {
 	steamSpy.Limit = cfg.ScanLimit
 	steamClient := steam.NewClient("")
 	steamClient.HTTP.Logger = logger
+	// APPDETAILS_MIN_INTERVAL (default 2s): the pacing between
+	// every appdetails request — cc=ua, cc=us and fallback calls
+	// all share this one HTTP client, so one setting governs the
+	// whole scan's request rate. The client's 429 backoff stays
+	// the httpclient defaults (30s doubling to a 2m cap, honouring
+	// Retry-After, with a client-wide cooldown): long enough that
+	// a rate-limited scan waits properly instead of re-tripping
+	// Steam seconds later.
+	steamClient.HTTP.MinInterval = cfg.AppDetailsMinInterval
 	scanService := pipeline.New(steamSpy, steamClient, store, logger)
 	scanService.ScanLimit = cfg.ScanLimit
 	// One sender adapter shared by /digest, /rescan, failure
@@ -155,7 +164,8 @@ func run(logger *slog.Logger) error {
 		"owner_user_id", cfg.OwnerUserID,
 		"data_dir", cfg.DataDir,
 		"timezone", cfg.Timezone,
-		"scan_limit", cfg.ScanLimit)
+		"scan_limit", cfg.ScanLimit,
+		"appdetails_min_interval", cfg.AppDetailsMinInterval)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -20,13 +20,16 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/bot"
+	"github.com/jeremyDev2/steam_discord_bot/internal/catalog"
 	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 	"github.com/jeremyDev2/steam_discord_bot/internal/pipeline"
 	"github.com/jeremyDev2/steam_discord_bot/internal/state"
@@ -333,4 +336,139 @@ func TestRescanAlreadyRunningReply(t *testing.T) {
 
 	close(cat.release)
 	require.NoError(t, <-done)
+}
+
+// Pacing spans every appdetails call a scan makes, not just the
+// first region: the cc=ua → cc=us fallback for an unavailable app
+// and the cc=us follow-up for a discounted app are all spaced by
+// the shared client's MinInterval, and both fallback behaviours
+// (US-only prices for the fallback app, both prices for the
+// discounted app) stay intact.
+func TestScanPricesPacesEveryAppdetailsCallIncludingFallbacks(t *testing.T) {
+	uaSale := priceBody(1000, 500, "249 ₴", 50)
+	usSale := priceBody(1999, 599, "$5.99", 50)
+	st := &fakeSteam{bodies: map[string]string{
+		"401|ua": `{"401":{"success":false}}`,
+		"401|us": appDetailsBody(401, "game", false, &usSale),
+		"400|ua": appDetailsBody(400, "game", false, &uaSale),
+		"400|us": appDetailsBody(400, "game", false, &usSale),
+	}}
+
+	type hit struct {
+		key string
+		at  time.Time
+	}
+	var mu sync.Mutex
+	var hits []hit
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits = append(hits, hit{
+			key: r.URL.Query().Get("appids") + "|" + r.URL.Query().Get("cc"),
+			at:  time.Now(),
+		})
+		mu.Unlock()
+		st.handler(w, r)
+	}))
+	defer srv.Close()
+
+	store, _ := newStore(t, nil)
+	h := fastHTTP(srv.URL)
+	h.MinInterval = 70 * time.Millisecond
+	h.RateLimitInitialBackoff = time.Millisecond
+	h.RateLimitMaxBackoff = 5 * time.Millisecond
+	svc := pipeline.New(nil, steam.NewClientWithHTTP(h), store, discardLogger())
+
+	games := []catalog.Game{
+		{AppID: 401, Name: "Fallback Game", Positive: 20000},
+		{AppID: 400, Name: "Sale Game", Positive: 30000},
+	}
+	outcome, err := svc.ScanPricesDetailed(context.Background(), games)
+	require.NoError(t, err)
+	require.Len(t, outcome.Scanned, 2)
+	assert.Empty(t, outcome.Skipped)
+
+	// Fallback behaviour intact: 401 carries only its USD price,
+	// 400 carries both.
+	assert.Nil(t, outcome.Scanned[0].UAPrice)
+	assert.NotNil(t, outcome.Scanned[0].USPrice)
+	assert.NotNil(t, outcome.Scanned[1].UAPrice)
+	assert.NotNil(t, outcome.Scanned[1].USPrice)
+
+	mu.Lock()
+	defer mu.Unlock()
+	keys := make([]string, len(hits))
+	for i, hh := range hits {
+		keys[i] = hh.key
+	}
+	assert.Equal(t, []string{"401|ua", "401|us", "400|ua", "400|us"}, keys,
+		"fallback and discounted follow-up calls happen in scan order")
+	for i := 1; i < len(hits); i++ {
+		assert.GreaterOrEqual(t, hits[i].at.Sub(hits[i-1].at), 55*time.Millisecond,
+			"call %s must be paced after %s", hits[i].key, hits[i-1].key)
+	}
+}
+
+// A terminally rate-limited digest leaves a cooldown on the
+// shared Steam client: an immediate retry waits that cooldown
+// out before its first request (instead of hammering Steam
+// again), posts the rate-limit notice again, and — once Steam
+// recovers and the next cooldown expires — /rescan completes the
+// pending digest normally.
+func TestScanRateLimitCooldownDelaysNextScanAttempt(t *testing.T) {
+	spec := discountedSpec(400, 30_000, 50)
+	seed := &state.State{
+		Version:                     1,
+		Catalog:                     specsToCatalog([]digestGameSpec{spec}),
+		LastReportedDiscountPercent: map[int]int{},
+		HasCompletedFirstDigest:     true,
+	}
+	store, path := seedStore(t, seed)
+	before := stateBytes(t, path)
+
+	st := &fakeSteam{bodies: map[string]string{}}
+	st.setDiscount(spec)
+	st.setStatus("400|ua", http.StatusTooManyRequests)
+	srv := httptest.NewServer(http.HandlerFunc(st.handler))
+	defer srv.Close()
+
+	h := fastHTTP(srv.URL)
+	h.MinInterval = 0
+	h.MaxRetries = 0 // one attempt: the 429 is immediately terminal
+	h.RateLimitInitialBackoff = 350 * time.Millisecond
+	h.RateLimitMaxBackoff = 350 * time.Millisecond
+	svc := pipeline.New(nil, steam.NewClientWithHTTP(h), store, discardLogger())
+	sender := &fakeSender{}
+
+	start := time.Now()
+	result, err := svc.RunDigest(context.Background(), false, sender, testChannelID)
+	require.ErrorIs(t, err, httpclient.ErrRateLimited)
+	assert.True(t, result.RateLimited)
+	assert.Less(t, time.Since(start), 300*time.Millisecond,
+		"a terminal 429 aborts promptly; the wait becomes the cooldown")
+	require.Len(t, sender.sent(), 1)
+	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[0].content)
+
+	// Immediate retry while still limited: it must wait out the
+	// cooldown before asking Steam again.
+	callsBefore := len(st.steamCalls())
+	start = time.Now()
+	result, err = svc.RunDigest(context.Background(), false, sender, testChannelID)
+	require.ErrorIs(t, err, httpclient.ErrRateLimited)
+	assert.True(t, result.RateLimited)
+	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond,
+		"the retry must wait out the terminal cooldown, not hammer")
+	assert.Len(t, st.steamCalls(), callsBefore+1, "exactly one paced retry reached Steam")
+	assert.Equal(t, before, stateBytes(t, path), "state still untouched")
+
+	// Steam recovers: the next retry waits the new cooldown out,
+	// then posts the pending digest.
+	st.setStatus("400|ua", 0)
+	sender.reset()
+	start = time.Now()
+	result, err = svc.RunDigest(context.Background(), false, sender, testChannelID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Shown)
+	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond,
+		"even the recovering retry honours the outstanding cooldown")
+	assert.Equal(t, map[int]int{400: 50}, store.Snapshot().LastReportedDiscountPercent)
 }
