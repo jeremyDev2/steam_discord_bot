@@ -124,10 +124,13 @@ func TestFetchAppDetailsErrorsAreNotSilentSkips(t *testing.T) {
 	_, err := c.FetchAppDetails(context.Background(), 401, "ua")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "success=false")
+	assert.ErrorIs(t, err, steam.ErrUnavailable, "success=false is app-specific unavailability, not a systemic failure")
+	assert.True(t, steam.IsUnavailable(err))
 
 	_, err = c.FetchAppDetails(context.Background(), 402, "ua")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no entry")
+	assert.ErrorIs(t, err, steam.ErrUnavailable)
 }
 
 func TestFetchAppDetailsRejectsBadArguments(t *testing.T) {

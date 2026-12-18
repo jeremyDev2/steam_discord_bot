@@ -97,6 +97,13 @@ func run(logger *slog.Logger) error {
 	//    shared digest core in internal/pipeline).
 	steamSpy := catalog.NewClient("")
 	steamSpy.HTTP.Logger = logger
+	// SteamSpy's on-disk catalog cache (24h TTL; see
+	// internal/catalog/cache.go): <DATA_DIR>/steamspy-catalog-cache.json,
+	// i.e. /data/... in Docker, so it persists across restarts in
+	// the same volume as state.json and the 24h rule survives
+	// redeploys.
+	steamSpy.CachePath = filepath.Join(cfg.DataDir, catalog.CacheFileName)
+	steamSpy.CacheTTL = catalog.DefaultCacheTTL
 	steamClient := steam.NewClient("")
 	steamClient.HTTP.Logger = logger
 	scanService := pipeline.New(steamSpy, steamClient, store, logger)

@@ -10,6 +10,7 @@ package steam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -17,6 +18,21 @@ import (
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 )
+
+// ErrUnavailable marks an app-specific "Steam has no data for this
+// app in this region" answer: success:false, a missing entry, or a
+// missing data object. It is deliberately distinct from transport
+// failures (429, 5xx, network, decode), which say something about
+// Steam as a whole. Callers wrap it with %w, so errors.Is /
+// IsUnavailable still recognise it after wrapping. The pipeline
+// uses it to retry the other region (cc=ua success:false is common
+// for region-restricted apps that work fine with cc=us) and, when
+// both regions are unavailable, to skip just that one app instead
+// of aborting a whole scan.
+var ErrUnavailable = errors.New("appdetails unavailable (success=false or missing data)")
+
+// IsUnavailable reports whether err is (or wraps) ErrUnavailable.
+func IsUnavailable(err error) bool { return errors.Is(err, ErrUnavailable) }
 
 // DefaultBaseURL is the real Steam store API host. Tests point a
 // Client at an httptest server instead (see NewClient).
@@ -114,11 +130,12 @@ func NewClientWithHTTP(h *httpclient.Client) *Client {
 // region cc ("ua" or "us"), in English.
 //
 // A missing entry, success:false, or a missing data object is an
-// error, not a silent skip (SPEC.md §4.4): a scan that cannot see a
-// game must fail loudly rather than lose it silently. Callers who
-// only want type/price qualification use IsPaidBaseGame and friends
-// on the returned value. final_formatted strings are trimmed here
-// so every later consumer sees clean display prices.
+// error wrapping ErrUnavailable (see ErrUnavailable): never a
+// silent skip at this layer, because only the caller knows whether
+// to retry the other region, skip one app, or fail a scan. Callers
+// who only want type/price qualification use IsPaidBaseGame and
+// friends on the returned value. final_formatted strings are
+// trimmed here so every later consumer sees clean display prices.
 func (c *Client) FetchAppDetails(ctx context.Context, appID int, cc string) (*AppDetails, error) {
 	if c.HTTP == nil {
 		return nil, fmt.Errorf("steam: HTTP client is required")
@@ -141,10 +158,10 @@ func (c *Client) FetchAppDetails(ctx context.Context, appID int, cc string) (*Ap
 	}
 	entry, ok := raw[strconv.Itoa(appID)]
 	if !ok {
-		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): no entry in response", appID, cc)
+		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): no entry in response: %w", appID, cc, ErrUnavailable)
 	}
 	if !entry.Success || entry.Data == nil {
-		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): success=false or missing data", appID, cc)
+		return nil, fmt.Errorf("fetch appdetails for app %d (cc=%s): success=false or missing data: %w", appID, cc, ErrUnavailable)
 	}
 	d := entry.Data
 	if d.Price != nil {

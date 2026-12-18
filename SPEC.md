@@ -303,7 +303,18 @@ which case the deviation and its reason belong in the commit/PR description.
 - The catalog is refreshed (a) automatically before each scheduled weekly
   digest and (b) on demand via `/refresh-catalog`. `/digest` and `/rescan`
   reuse the persisted catalog; if none exists yet, they refresh it first.
-- A failed catalog refresh aborts the triggering digest the same way a failed
+- *Deviation (scan/rescan fix):* SteamSpy's API rules are followed — its
+  data refreshes once a day, so the popular catalog is cached in
+  `<DATA_DIR>/steamspy-catalog-cache.json` and refetched at most once per
+  24 hours; `request=all` pages are polled at most once per 60 seconds
+  (retries included). Page numbering was verified live: `page=0` is the
+  first page (1,000 entries; later pages may be short), with no overlap
+  between pages, so pagination still runs 0, 1, 2, … until an empty page
+  (entries are deduplicated by app ID regardless).
+- A failed catalog refresh falls back to the cached catalog when one
+  exists (24h cache first, then the catalog persisted in `state.json`)
+  and the scan continues over it. Only with no catalog at all does a
+  failed refresh abort the triggering digest the same way a failed
   price scan does (§4.10): no partial digest, no state advance, channel
   notice. A previously persisted catalog remains intact on disk.
 
@@ -336,9 +347,18 @@ which case the deviation and its reason belong in the commit/PR description.
   honouring `Retry-After` if present and the code stays simple. Exhausted
   retries or an unexpected/malformed response for any game fails the whole
   scan (§4.10).
-- A missing/`success: false` appdetails entry after retries is a scan
-  error, not a silent skip: all-or-nothing is what guarantees nothing is
-  lost silently.
+- *Deviation (scan/rescan fix):* a `success: false` (or missing-entry /
+  missing-data) appdetails response is app-specific, not systemic — it
+  wraps `steam.ErrUnavailable`. When `cc=ua` is unavailable the app is
+  retried with `cc=us` and scanned from that response (type/discount
+  from cc=us; the USD price is the only price, never relabelled as UAH,
+  and the digest line then shows that single price). When both regions
+  are unavailable the app is skipped — logged and counted, its
+  persisted catalog entry and last-reported record preserved — and the
+  scan continues with the remaining apps. A discounted cc=ua game whose
+  cc=us fetch is unavailable is likewise kept with its UAH price only.
+  Systemic failures (429/5xx/network/malformed after retries) still fail
+  the whole scan (§4.10).
 
 ### 4.5 Discount-change detection and state
 
@@ -495,8 +515,10 @@ Rules:
 
 | Failure | Behaviour |
 |---|---|
-| SteamSpy catalog fetch fails (after retries) | Abort the digest; post the channel notice; reported-discount state untouched; persisted catalog (if any) kept. |
+| SteamSpy catalog fetch fails (after retries) | Fall back to the cached catalog (24h disk cache, else the persisted `state.json` catalog) and continue; only with no catalog at all: abort the digest, post the channel notice, reported-discount state untouched. |
+| Appdetails `success:false` / missing data for one app | Retry with the other region (`cc=ua` → `cc=us`); if both are unavailable, skip/log/count that app (history preserved) and continue the scan. |
 | Appdetails rate-limited (429) / 5xx / network, retries exhausted; malformed/unexpected response | Abort the **whole** scan. **No partial digest.** Post the channel notice. Reported-discount state does not advance. |
+| SteamSpy answers 200 with non-JSON (e.g. overloaded plain text) | Retried within the `request=all` rate limit (one request per 60s) like other transient failures; exhausted retries behave as a catalog fetch failure (cache fallback above). |
 | One or more chunks fail to post to Discord | Log the error with context; do not advance reported state for entries not successfully posted (a retry may re-send a chunk — an accepted v1 limitation; keep the code simple). |
 | Channel notice itself fails to post | Log only. |
 | Invalid/missing config at startup | Log the offending variable name, exit non-zero, never print `DISCORD_TOKEN`. |

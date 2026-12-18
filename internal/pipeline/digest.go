@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -52,6 +53,12 @@ type DigestResult struct {
 	// restart guard. It is only ever true together with
 	// Scheduled, and Shown/MessagesSent stay zero then.
 	AlreadyRan bool
+	// SkippedCount is how many catalog apps the scan had to skip
+	// because Steam returned no data for them in either region
+	// (see ScanPricesDetailed). Their catalog entries and
+	// last-reported records are preserved in state, so a skipped
+	// sale is deferred to a later scan, never lost or re-reported.
+	SkippedCount int
 	// ScanFailed reports that the catalog fetch or the price scan
 	// itself failed (after the HTTP clients' retries). No digest
 	// was posted and no state advanced; exactly one failure notice
@@ -181,7 +188,7 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 	games := prev.Catalog
 	if opts.refreshCatalog || len(games) == 0 {
 		// Fetch a fresh popular catalog, then scan just that
-		// list (scanPrices confirms paid base games). This is
+		// list (the price scan confirms paid base games). This is
 		// inlined rather than calling RefreshCatalog because
 		// that method takes the scan lock we already hold (and
 		// would persist state before the digest posts).
@@ -193,32 +200,45 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 		}
 		popular, err := s.catalog.FetchPopularCatalog(ctx)
 		if err != nil {
-			// A failed catalog fetch aborts the digest like a
-			// failed scan (SPEC.md §4.3/§4.10): channel notice,
-			// no state advance, any persisted catalog untouched
-			// on disk (we have not replaced anything yet).
-			var wrapped error
-			if scheduled {
-				wrapped = fmt.Errorf("scheduled digest: fetch SteamSpy catalog: %w", err)
+			// Fall back to the persisted catalog when one exists
+			// (games still holds prev.Catalog here: the catalog
+			// client has already tried its own 24h cache). A
+			// SteamSpy outage then posts a digest from yesterday's
+			// popularity list instead of failing the scan — but
+			// cancellation never falls back, and with no persisted
+			// catalog there is nothing to fall back to.
+			if ctx.Err() == nil && len(games) > 0 {
+				s.logger.Warn("catalog fetch failed; falling back to persisted catalog",
+					"scheduled", scheduled, "catalog_games", len(games), "error", err)
 			} else {
-				wrapped = fmt.Errorf("digest: fetch SteamSpy catalog: %w", err)
+				// A failed catalog fetch aborts the digest like a
+				// failed scan (SPEC.md §4.3/§4.10): channel notice,
+				// no state advance, any persisted catalog untouched
+				// on disk (we have not replaced anything yet).
+				var wrapped error
+				if scheduled {
+					wrapped = fmt.Errorf("scheduled digest: fetch SteamSpy catalog: %w", err)
+				} else {
+					wrapped = fmt.Errorf("digest: fetch SteamSpy catalog: %w", err)
+				}
+				s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
+				return DigestResult{
+					First: isFirst, Full: opts.full,
+					Scheduled: scheduled, ScheduledFor: opts.scheduledFor,
+					ScanFailed: true, RateLimited: httpclient.IsRateLimited(err),
+				}, wrapped
 			}
-			s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
-			return DigestResult{
-				First: isFirst, Full: opts.full,
-				Scheduled: scheduled, ScheduledFor: opts.scheduledFor,
-				ScanFailed: true, RateLimited: httpclient.IsRateLimited(err),
-			}, wrapped
+		} else {
+			games = popular
 		}
-		games = popular
 	}
 
-	scanned, err := s.scanPrices(ctx, games)
+	outcome, err := s.ScanPricesDetailed(ctx, games)
 	if err != nil {
-		// All-or-nothing (SPEC.md §4.4/§4.10): scanPrices already
-		// discarded any partial result, so here we post the
-		// channel notice and return without touching state. The
-		// whole pending digest is recomputed by the next run.
+		// All-or-nothing for systemic failures (SPEC.md §4.4/§4.10):
+		// the scan already discarded any partial result, so here we
+		// post the channel notice and return without touching state.
+		// The whole pending digest is recomputed by the next run.
 		wrapped := fmt.Errorf("digest: %w", err)
 		s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
 		return DigestResult{
@@ -228,27 +248,28 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 		}, wrapped
 	}
 
-	// Convert discounted games to digest entries. scanPrices
-	// guarantees both regional prices for a discounted game; the
-	// nil check here keeps a future scan change from ever
-	// formatting a half-empty line instead of failing loudly.
+	scanned, skipped := outcome.Scanned, outcome.Skipped
+
+	// Convert discounted games to digest entries. The scan
+	// guarantees at least one regional price for a discounted
+	// game: normally both, but a single-region fallback game
+	// (cc=ua or cc=us unavailable) carries only the price Steam
+	// returned, and its line shows just that price — never a
+	// borrowed currency. The both-missing check keeps a future
+	// scan change from ever formatting a completely price-less
+	// line instead of failing loudly.
 	entries := make([]digest.Entry, 0, len(scanned))
 	for _, g := range scanned {
 		if !g.IsDiscounted() {
 			continue
 		}
-		if g.UAPrice == nil || g.USPrice == nil {
-			// scanPrices guarantees both prices for a discounted
-			// game, so reaching this means the scan result is
-			// internally inconsistent: treat it as a failed scan
-			// (notice, no state advance) rather than posting a
-			// half-formed digest.
-			wrapped := fmt.Errorf("digest: app %d is discounted but missing a UA/USD price", g.Game.AppID)
+		if g.UAPrice == nil && g.USPrice == nil {
+			wrapped := fmt.Errorf("digest: app %d is discounted but missing both UA and USD prices", g.Game.AppID)
 			s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
 			return DigestResult{
 				First: isFirst, Full: opts.full,
 				Scheduled: scheduled, ScheduledFor: opts.scheduledFor,
-				ScanFailed: true,
+				ScanFailed: true, SkippedCount: len(skipped),
 			}, wrapped
 		}
 		entries = append(entries, digest.Entry{
@@ -256,8 +277,8 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 			Name:             g.Game.Name,
 			TotalReviews:     g.Game.TotalReviews,
 			DiscountPercent:  g.DiscountPercent,
-			UAFinalFormatted: g.UAPrice.FinalFormatted,
-			USFinalFormatted: g.USPrice.FinalFormatted,
+			UAFinalFormatted: priceString(g.UAPrice),
+			USFinalFormatted: priceString(g.USPrice),
 		})
 	}
 
@@ -266,6 +287,7 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 		Shown:          len(plan.Shown),
 		CandidateCount: len(plan.Candidates),
 		LeftOut:        plan.LeftOut,
+		SkippedCount:   len(skipped),
 		First:          isFirst,
 		Full:           opts.full,
 		Scheduled:      scheduled,
@@ -292,7 +314,7 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 	// and only now — the state may advance. For a scheduled run
 	// the same atomic write also stamps the slot, so the
 	// reported records and the restart guard can never disagree.
-	next := nextStateAfterDigest(prev, scanned, plan.Shown, opts.scheduledFor)
+	next := nextStateAfterDigest(prev, scanned, skipped, plan.Shown, opts.scheduledFor)
 	if err := s.store.Replace(next); err != nil {
 		return result, fmt.Errorf("digest: persist state: %w", err)
 	}
@@ -300,7 +322,7 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 	finishArgs := []any{
 		"candidates", result.CandidateCount, "shown", result.Shown,
 		"left_out", result.LeftOut, "messages_sent", result.MessagesSent,
-		"duration", time.Since(start),
+		"skipped", result.SkippedCount, "duration", time.Since(start),
 	}
 	if scheduled {
 		finishArgs = append(finishArgs, "scheduled_for", opts.scheduledFor.Format(time.RFC3339))
@@ -312,8 +334,12 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 // nextStateAfterDigest builds the state to persist after a
 // successful digest scan (SPEC.md §4.5):
 //
-//   - the catalog becomes the freshly scanned qualified games;
+//   - the catalog becomes the freshly scanned qualified games,
+//     plus any skipped apps (invisible in both regions this round:
+//     their entry is kept, see ScanPricesDetailed);
 //   - shown games are recorded at their current discount;
+//   - skipped apps keep any previous record unchanged (their
+//     current discount is unknown, not zero);
 //   - discounted games that were not shown (steady, shallower,
 //     or cut off by the cap) keep any previous record unchanged,
 //     so a capped-out candidate stays a candidate next time;
@@ -326,13 +352,17 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 //     stamped as last_scheduled_digest_at. Manual runs pass a
 //     zero time and leave the previous stamp untouched (Clone
 //     already carried it over).
-func nextStateAfterDigest(prev state.State, scanned []ScannedGame, shown []digest.Entry, scheduledFor time.Time) state.State {
+func nextStateAfterDigest(prev state.State, scanned []ScannedGame, skipped []SkippedApp, shown []digest.Entry, scheduledFor time.Time) state.State {
 	next := prev.Clone()
-	next.Catalog = make([]catalog.Game, 0, len(scanned))
+	next.Catalog = make([]catalog.Game, 0, len(scanned)+len(skipped))
 	for _, g := range scanned {
 		next.Catalog = append(next.Catalog, g.Game)
 	}
-	next.LastReportedDiscountPercent = nextReportedRecords(prev.LastReportedDiscountPercent, scanned, shown)
+	for _, sk := range skipped {
+		next.Catalog = append(next.Catalog, sk.Game)
+	}
+	sortCatalog(next.Catalog)
+	next.LastReportedDiscountPercent = nextReportedRecords(prev.LastReportedDiscountPercent, scanned, skipped, shown)
 	if len(shown) > 0 {
 		next.HasCompletedFirstDigest = true
 	}
@@ -347,13 +377,13 @@ func nextStateAfterDigest(prev state.State, scanned []ScannedGame, shown []diges
 // nextStateAfterDigest; see its rules above. Rebuilding the map
 // from the scanned list (rather than mutating the old one) is
 // what makes departed games' records disappear.
-func nextReportedRecords(prev map[int]int, scanned []ScannedGame, shown []digest.Entry) map[int]int {
+func nextReportedRecords(prev map[int]int, scanned []ScannedGame, skipped []SkippedApp, shown []digest.Entry) map[int]int {
 	sent := make(map[int]int, len(shown))
 	for _, e := range shown {
 		sent[e.AppID] = e.DiscountPercent
 	}
 
-	next := make(map[int]int, len(scanned))
+	next := make(map[int]int, len(scanned)+len(skipped))
 	for _, g := range scanned {
 		if !g.IsDiscounted() {
 			continue // sale ended: any old record is dropped
@@ -366,7 +396,21 @@ func nextReportedRecords(prev map[int]int, scanned []ScannedGame, shown []digest
 		// Not shown and never reported (cut off by the cap as a
 		// new sale): stays absent, so it remains a candidate.
 	}
+	for _, sk := range skipped {
+		// Current discount unknown (not zero): preserve any
+		// record exactly so next round's comparison is honest.
+		if pct, ok := prev[sk.Game.AppID]; ok {
+			next[sk.Game.AppID] = pct
+		}
+	}
 	return next
+}
+
+// sortCatalog orders catalog entries by app ID ascending, the
+// persisted order everywhere else in the bot (see
+// catalog.FilterPopular).
+func sortCatalog(games []catalog.Game) {
+	sort.Slice(games, func(i, j int) bool { return games[i].AppID < games[j].AppID })
 }
 
 // DigestHandler adapts RunDigest to bot.Handler for /digest, so

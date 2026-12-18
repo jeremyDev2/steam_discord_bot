@@ -197,6 +197,28 @@ func TestFormatLineTrimsPricesAndSanitizesName(t *testing.T) {
 	assert.NotContains(t, line, "\n", "one game per line, always")
 }
 
+// Single-region fallback games (Steam returned success:false for
+// cc=ua, so only cc=us data exists — app 12140 in production) show
+// only the price that exists, never a duplicated currency.
+func TestFormatLineSingleRegionFallback(t *testing.T) {
+	usOnly := digest.Entry{
+		AppID:            12140,
+		Name:             "Max Payne",
+		DiscountPercent:  65,
+		USFinalFormatted: "$3.49",
+	}
+	assert.Equal(t,
+		"[Max Payne](https://store.steampowered.com/app/12140/) — -65% — $3.49",
+		digest.FormatLine(usOnly))
+
+	uaOnly := usOnly
+	uaOnly.UAFinalFormatted = "100 ₴"
+	uaOnly.USFinalFormatted = ""
+	assert.Equal(t,
+		"[Max Payne](https://store.steampowered.com/app/12140/) — -65% — 100 ₴",
+		digest.FormatLine(uaOnly))
+}
+
 func TestSanitizeName(t *testing.T) {
 	tests := []struct {
 		name string

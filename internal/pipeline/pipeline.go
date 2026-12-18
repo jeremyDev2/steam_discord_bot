@@ -8,11 +8,25 @@
 // Store, so there is exactly one definition of "qualified" and
 // one place where state is allowed to advance.
 //
-// Failure posture is all-or-nothing: any fetch that fails after
-// retries aborts the whole refresh and the persisted state is left
-// byte-for-byte untouched. A refresh never marks a discount as
-// "reported" — nothing has been posted to Discord yet (that is the
-// digest tickets' job, after a successful post).
+// Failure posture is all-or-nothing for systemic failures: a
+// transport/HTTP failure after retries aborts the whole refresh
+// and the persisted state is left untouched. Two failures are
+// deliberately *not* systemic, because they say something about
+// one app or one upstream, not about the scan as a whole:
+//
+//   - SteamSpy catalog fetch failure with a cached/persisted
+//     catalog available falls back to that catalog (the catalog
+//     client prefers its 24h cache; the pipeline falls back to
+//     the catalog persisted in state.json).
+//   - An app Steam returns success:false for in both regions
+//     (cc=ua failures are retried with cc=us first) is skipped,
+//     logged and counted, its persisted catalog entry and
+//     reported-discount record are preserved, and the scan
+//     continues with the remaining apps.
+//
+// A refresh never marks a discount as "reported" — nothing has
+// been posted to Discord yet (that is the digest tickets' job,
+// after a successful post).
 package pipeline
 
 import (
@@ -51,12 +65,37 @@ type PriceSource interface {
 // ScannedGame is one qualified game plus its current prices.
 // USPrice is set only when the game is discounted: cc=us is fetched
 // only for discounted games (SPEC.md §4.4), so a nil USPrice means
-// "not discounted in either region", not "fetch failed".
+// "not discounted in either region", not "fetch failed" — except
+// for a cc=ua-unavailable fallback game (see ScanPricesDetailed), where
+// USPrice is the only price Steam returned and UAPrice is nil.
+// Symmetrically, UAPrice alone means cc=us was unavailable for a
+// discounted game. At most one side is ever missing, and only when
+// Steam itself returned no data for the other region; a currency
+// is never borrowed to fill the gap.
 type ScannedGame struct {
 	Game            catalog.Game
-	DiscountPercent int // from the cc=ua response
+	DiscountPercent int // from cc=ua, or cc=us when cc=ua was unavailable
 	UAPrice         *steam.PriceOverview
 	USPrice         *steam.PriceOverview
+}
+
+// SkippedApp is one catalog game the scan could not see in either
+// region (success:false / missing data for both cc=ua and cc=us).
+// It is logged and counted by the scan, excluded from the scanned
+// results, and — unlike a game whose sale ended — its persisted
+// catalog entry and last-reported record are preserved by callers,
+// so one region-restricted app can neither abort a scan nor lose
+// its reporting history.
+type SkippedApp struct {
+	Game   catalog.Game
+	Reason string
+}
+
+// ScanOutcome is the full result of one price scan: the qualified
+// games it could price, plus the apps it had to skip.
+type ScanOutcome struct {
+	Scanned []ScannedGame
+	Skipped []SkippedApp
 }
 
 // IsDiscounted reports whether the game is currently on sale.
@@ -72,6 +111,12 @@ type RefreshResult struct {
 	QualifiedCount int
 	// DiscountedCount is how many qualified games are on sale now.
 	DiscountedCount int
+	// Skipped is the apps Steam returned no data for in either
+	// region; SkippedCount is len(Skipped). Their catalog entries
+	// stay persisted (see RefreshCatalog), so this count is the
+	// owner's cue that a few apps were invisible this round.
+	Skipped      []SkippedApp
+	SkippedCount int
 }
 
 // Service runs the pipeline against a Store. The scan mutex is
@@ -119,21 +164,46 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 
 	start := time.Now()
 	s.logger.Info("catalog refresh starting")
+	prev := s.store.Snapshot()
 	popular, err := s.catalog.FetchPopularCatalog(ctx)
 	if err != nil {
-		return RefreshResult{}, fmt.Errorf("refresh catalog: fetch SteamSpy catalog: %w", err)
+		// Fall back to the catalog persisted in state.json when
+		// one exists: the client already falls back to its own
+		// 24h on-disk cache, and this covers deploys whose cache
+		// file predates the upgrade. A SteamSpy outage then
+		// refreshes prices over yesterday's popularity list
+		// instead of failing outright. Cancellation never falls
+		// back; with nothing persisted the error stands.
+		if ctx.Err() == nil && len(prev.Catalog) > 0 {
+			s.logger.Warn("catalog fetch failed; falling back to persisted catalog",
+				"catalog_games", len(prev.Catalog), "error", err)
+			popular = prev.Catalog
+		} else {
+			return RefreshResult{}, fmt.Errorf("refresh catalog: fetch SteamSpy catalog: %w", err)
+		}
 	}
-	scanned, err := s.scanPrices(ctx, popular)
+	outcome, err := s.ScanPricesDetailed(ctx, popular)
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("refresh catalog: %w", err)
 	}
+	scanned, skipped := outcome.Scanned, outcome.Skipped
 
-	prev := s.store.Snapshot()
 	next := prev.Clone()
-	next.Catalog = make([]catalog.Game, 0, len(scanned))
-	next.LastReportedDiscountPercent = map[int]int{}
+	next.Catalog = make([]catalog.Game, 0, len(scanned)+len(skipped))
 	for _, g := range scanned {
 		next.Catalog = append(next.Catalog, g.Game)
+	}
+	// Skipped apps keep their catalog entry: "Steam returned no
+	// data this round" is not "this game left the catalog", and
+	// dropping it would silently un-popular-list a game that is
+	// probably just region-restricted in cc=ua.
+	for _, sk := range skipped {
+		next.Catalog = append(next.Catalog, sk.Game)
+	}
+	sortCatalog(next.Catalog)
+
+	next.LastReportedDiscountPercent = map[int]int{}
+	for _, g := range scanned {
 		if g.IsDiscounted() {
 			if pct, reported := prev.LastReportedDiscountPercent[g.Game.AppID]; reported {
 				// Kept as-is: this discount has not been posted
@@ -146,11 +216,23 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 		// (sale ended). No record + discounted: stays absent
 		// until a digest actually posts it.
 	}
+	for _, sk := range skipped {
+		// Unknown current discount: preserve any record exactly,
+		// neither advancing nor clearing it.
+		if pct, reported := prev.LastReportedDiscountPercent[sk.Game.AppID]; reported {
+			next.LastReportedDiscountPercent[sk.Game.AppID] = pct
+		}
+	}
 	if err := s.store.Replace(next); err != nil {
 		return RefreshResult{}, fmt.Errorf("refresh catalog: persist state: %w", err)
 	}
 
-	result := RefreshResult{Qualified: scanned, QualifiedCount: len(scanned)}
+	result := RefreshResult{
+		Qualified:      scanned,
+		QualifiedCount: len(scanned),
+		Skipped:        skipped,
+		SkippedCount:   len(skipped),
+	}
 	for _, g := range scanned {
 		if g.IsDiscounted() {
 			result.DiscountedCount++
@@ -158,7 +240,8 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 	}
 	s.logger.Info("catalog refresh finished",
 		"popular", len(popular), "qualified", result.QualifiedCount,
-		"discounted", result.DiscountedCount, "duration", time.Since(start))
+		"discounted", result.DiscountedCount, "skipped", result.SkippedCount,
+		"duration", time.Since(start))
 	return result, nil
 }
 
@@ -169,27 +252,90 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 // callers that need the one-scan-at-a-time guarantee should go
 // through a guarded entry point such as RefreshCatalog.
 //
-// The scan is sequential and all-or-nothing: the HTTP clients
-// throttle each request, and the first fetch that ultimately fails
-// aborts the whole scan with an error (never a partial result).
+// The scan is sequential. Systemic failures (transport errors,
+// HTTP 429/5xx after retries, malformed responses) abort the
+// whole scan with an error and no partial result — those say
+// Steam as a whole is unreachable, so posting anything would lose
+// discounts silently. App-specific unavailability is different:
+// see ScanPricesDetailed.
 func (s *Service) ScanPrices(ctx context.Context, games []catalog.Game) ([]ScannedGame, error) {
-	return s.scanPrices(ctx, games)
+	outcome, err := s.ScanPricesDetailed(ctx, games)
+	if err != nil {
+		return nil, err
+	}
+	return outcome.Scanned, nil
 }
 
-func (s *Service) scanPrices(ctx context.Context, games []catalog.Game) ([]ScannedGame, error) {
+// ScanPricesDetailed is ScanPrices plus the skipped apps: games
+// Steam returned success:false (or no data) for in *both* regions.
+//
+// Region fallback: cc=ua comes back success:false for some apps
+// (region-restricted store entries — app 12140, Max Payne, is the
+// observed example) while the same app works with cc=us. So when
+// the cc=ua fetch reports steam.ErrUnavailable, the app is retried
+// with cc=us and that response becomes the primary one: type and
+// discount come from cc=us, and the USD price is the only price
+// (UAPrice stays nil — a USD amount is never relabelled as UAH).
+// Only when cc=us is unavailable too is the app skipped: logged,
+// counted in ScanOutcome.Skipped, and the scan continues with the
+// next game instead of aborting.
+//
+// Symmetrically, a discounted cc=ua game whose cc=us fetch is
+// unavailable (or carries no price_overview) is kept with its UAH
+// price only, rather than being dropped for want of the second
+// region. The digest line then shows whichever single price Steam
+// returned (see digest.FormatLine).
+//
+// A systemic cc=us failure (429/5xx/network/decode) in either path
+// still aborts the scan: that is Steam-wide trouble, not one app.
+func (s *Service) ScanPricesDetailed(ctx context.Context, games []catalog.Game) (ScanOutcome, error) {
 	if s.steam == nil {
-		return nil, fmt.Errorf("pipeline: steam client is required")
+		return ScanOutcome{}, fmt.Errorf("pipeline: steam client is required")
 	}
-	scanned := make([]ScannedGame, 0, len(games))
+	outcome := ScanOutcome{
+		Scanned: make([]ScannedGame, 0, len(games)),
+	}
 	for _, game := range games {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return ScanOutcome{}, err
 		}
 		game.TotalReviews = game.Total()
 
 		ua, err := s.steam.FetchAppDetails(ctx, game.AppID, steam.RegionUA)
 		if err != nil {
-			return nil, fmt.Errorf("scan prices for app %d: %w", game.AppID, err)
+			if !steam.IsUnavailable(err) {
+				return ScanOutcome{}, fmt.Errorf("scan prices for app %d: %w", game.AppID, err)
+			}
+			// cc=ua has no data for this app: retry cc=us as the
+			// primary region before giving up on the app.
+			s.logger.Warn("appdetails cc=ua unavailable; retrying with cc=us",
+				"app_id", game.AppID, "error", err)
+			us, usErr := s.steam.FetchAppDetails(ctx, game.AppID, steam.RegionUS)
+			if usErr != nil {
+				if steam.IsUnavailable(usErr) {
+					// Invisible in both regions: skip just this
+					// app and keep scanning the rest.
+					s.logger.Warn("skipping app unavailable in both regions; continuing scan",
+						"app_id", game.AppID, "error", usErr)
+					outcome.Skipped = append(outcome.Skipped, SkippedApp{
+						Game:   game,
+						Reason: fmt.Sprintf("cc=ua: %v; cc=us: %v", err, usErr),
+					})
+					continue
+				}
+				return ScanOutcome{}, fmt.Errorf("scan prices for app %d (cc=us fallback): %w", game.AppID, usErr)
+			}
+			if !us.IsPaidBaseGame() {
+				continue
+			}
+			outcome.Scanned = append(outcome.Scanned, ScannedGame{
+				Game:            game,
+				DiscountPercent: us.DiscountPercent(),
+				USPrice:         clonePrice(us.Price),
+				// UAPrice deliberately nil: Steam returned no
+				// UAH price for this app, and none is invented.
+			})
+			continue
 		}
 		// Only paid base games qualify: DLC, demos, bundles,
 		// soundtracks and free-to-play titles are excluded here,
@@ -206,10 +352,22 @@ func (s *Service) scanPrices(ctx context.Context, games []catalog.Game) ([]Scann
 		if ua.IsDiscounted() {
 			us, err := s.steam.FetchAppDetails(ctx, game.AppID, steam.RegionUS)
 			if err != nil {
-				return nil, fmt.Errorf("scan prices for app %d (cc=us): %w", game.AppID, err)
+				if steam.IsUnavailable(err) {
+					// Keep the sale with its UAH price only,
+					// logged, rather than dropping a known
+					// discount for want of the second region.
+					s.logger.Warn("appdetails cc=us unavailable for discounted game; keeping cc=ua price only",
+						"app_id", game.AppID, "error", err)
+					outcome.Scanned = append(outcome.Scanned, entry)
+					continue
+				}
+				return ScanOutcome{}, fmt.Errorf("scan prices for app %d (cc=us): %w", game.AppID, err)
 			}
 			if us.Price == nil {
-				return nil, fmt.Errorf("scan prices for app %d (cc=us): missing price_overview for discounted game", game.AppID)
+				s.logger.Warn("appdetails cc=us has no price_overview for discounted game; keeping cc=ua price only",
+					"app_id", game.AppID)
+				outcome.Scanned = append(outcome.Scanned, entry)
+				continue
 			}
 			if us.DiscountPercent() != ua.DiscountPercent() {
 				// Regions disagree on the percent: keep the UA
@@ -220,9 +378,17 @@ func (s *Service) scanPrices(ctx context.Context, games []catalog.Game) ([]Scann
 			}
 			entry.USPrice = clonePrice(us.Price)
 		}
-		scanned = append(scanned, entry)
+		outcome.Scanned = append(outcome.Scanned, entry)
 	}
-	return scanned, nil
+	if len(outcome.Skipped) > 0 {
+		ids := make([]int, 0, len(outcome.Skipped))
+		for _, sk := range outcome.Skipped {
+			ids = append(ids, sk.Game.AppID)
+		}
+		s.logger.Warn("price scan skipped apps Steam returned no data for in either region",
+			"skipped", len(outcome.Skipped), "app_ids", ids)
+	}
+	return outcome, nil
 }
 
 func clonePrice(p *steam.PriceOverview) *steam.PriceOverview {
@@ -231,6 +397,17 @@ func clonePrice(p *steam.PriceOverview) *steam.PriceOverview {
 	}
 	copied := *p
 	return &copied
+}
+
+// priceString renders a possibly-missing regional price for a
+// digest entry: "" when Steam returned no price for that region
+// (single-region fallback games), so the line shows only the
+// price that exists.
+func priceString(p *steam.PriceOverview) string {
+	if p == nil {
+		return ""
+	}
+	return p.FinalFormatted
 }
 
 // RefreshCatalogHandler adapts RefreshCatalog to bot.Handler, so
@@ -264,7 +441,16 @@ func (s *Service) RefreshCatalogHandler() bot.Handler {
 			}
 			return "Catalog refresh failed. Please try again later.", nil
 		}
-		return fmt.Sprintf("Catalog refreshed: %d popular paid games qualified (%d currently discounted).",
-			result.QualifiedCount, result.DiscountedCount), nil
+		reply := fmt.Sprintf("Catalog refreshed: %d popular paid games qualified (%d currently discounted).",
+			result.QualifiedCount, result.DiscountedCount)
+		if result.SkippedCount > 0 {
+			noun := "app"
+			if result.SkippedCount != 1 {
+				noun = "apps"
+			}
+			reply += fmt.Sprintf(" Skipped %d %s Steam returned no data for in either region.",
+				result.SkippedCount, noun)
+		}
+		return reply, nil
 	}
 }
