@@ -309,8 +309,16 @@ which case the deviation and its reason belong in the commit/PR description.
   24 hours; `request=all` pages are polled at most once per 60 seconds
   (retries included). Page numbering was verified live: `page=0` is the
   first page (1,000 entries; later pages may be short), with no overlap
-  between pages, so pagination still runs 0, 1, 2, … until an empty page
-  (entries are deduplicated by app ID regardless).
+  between pages, so pagination still runs 0, 1, 2, … (entries are
+  deduplicated by app ID regardless). *Deviation (past-the-end fix):*
+  the live catalog does not always end with an empty page — after
+  short final pages (1,000 / 942 / 10 entries) the past-the-end page
+  answers HTTP 500 or the overloaded plain text instead of `{}`. So
+  after a short page (< 1,000 entries) the next page is probed exactly
+  once, without retries: an empty or failed probe (anything but
+  cancellation) completes the fetch successfully with the entries
+  collected so far. Errors on any other page still retry and fall
+  back to cache as below.
 - A failed catalog refresh falls back to the cached catalog when one
   exists (24h cache first, then the catalog persisted in `state.json`)
   and the scan continues over it. Only with no catalog at all does a
@@ -518,7 +526,7 @@ Rules:
 | SteamSpy catalog fetch fails (after retries) | Fall back to the cached catalog (24h disk cache, else the persisted `state.json` catalog) and continue; only with no catalog at all: abort the digest, post the channel notice, reported-discount state untouched. |
 | Appdetails `success:false` / missing data for one app | Retry with the other region (`cc=ua` → `cc=us`); if both are unavailable, skip/log/count that app (history preserved) and continue the scan. |
 | Appdetails rate-limited (429) / 5xx / network, retries exhausted; malformed/unexpected response | Abort the **whole** scan. **No partial digest.** Post the channel notice. Reported-discount state does not advance. |
-| SteamSpy answers 200 with non-JSON (e.g. overloaded plain text) | Retried within the `request=all` rate limit (one request per 60s) like other transient failures; exhausted retries behave as a catalog fetch failure (cache fallback above). |
+| SteamSpy answers 200 with non-JSON (e.g. overloaded plain text) | Retried within the `request=all` rate limit (one request per 60s) like other transient failures; exhausted retries behave as a catalog fetch failure (cache fallback above). Exception: the single probe page after a short page (§4.3) is not retried — its failure (500/non-JSON/empty) completes the fetch with the entries collected so far. |
 | One or more chunks fail to post to Discord | Log the error with context; do not advance reported state for entries not successfully posted (a retry may re-send a chunk — an accepted v1 limitation; keep the code simple). |
 | Channel notice itself fails to post | Log only. |
 | Invalid/missing config at startup | Log the offending variable name, exit non-zero, never print `DISCORD_TOKEN`. |
@@ -767,7 +775,10 @@ no-repeat history. That is why the Always Free VM is the primary target.
 These are verification tasks during implementation, not product questions:
 
 - SteamSpy `request=all` pagination really terminates with an empty page and
-  returns `appid`/`name`/`positive`/`negative` as assumed.
+  returns `appid`/`name`/`positive`/`negative` as assumed. (Verified
+  during the scan/rescan fix: entry fields hold, but the past-the-end
+  page may answer HTTP 500/overloaded text instead of an empty page —
+  handled by the short-page probe in §4.3.)
 - The current `appdetails` response shape still carries `data.type`,
   `data.is_free`, and `price_overview.{initial,final,final_formatted,discount_percent}`
   for `cc=ua`/`cc=us` with English, including how `final_formatted` is

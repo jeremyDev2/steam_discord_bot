@@ -47,6 +47,35 @@ func TestGetJSONDecodesOKResponse(t *testing.T) {
 	assert.Equal(t, 7, out.N)
 }
 
+func TestGetJSONOnceMakesExactlyOneAttempt(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	// fastClient allows 3 retries; GetJSONOnce must ignore that
+	// budget — the caller's probe wants one answer, fast.
+	err := fastClient(server.URL).GetJSONOnce(context.Background(), "/api.php", nil, &struct{}{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "500")
+	assert.Equal(t, int32(1), calls.Load(), "exactly one attempt, no retries")
+}
+
+func TestGetJSONOnceDecodesOKResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer server.Close()
+
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	require.NoError(t, fastClient(server.URL).GetJSONOnce(context.Background(), "/x", nil, &out))
+	assert.True(t, out.OK)
+}
+
 func TestGetJSONRetriesTransient5xxThenSucceeds(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -122,6 +122,111 @@ func TestFetchPageHTTPFailurePropagates(t *testing.T) {
 	assert.Contains(t, err.Error(), "SteamSpy page 0")
 }
 
+// steamSpyPageJSON builds one SteamSpy `request=all` page body
+// with n entries whose app IDs start at base, so tests can serve
+// realistically sized pages (1000/942/10) with no overlap.
+func steamSpyPageJSON(base, n int) string {
+	body := "{"
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			body += ","
+		}
+		appID := base + i
+		body += fmt.Sprintf(`"%d":{"appid":%d,"name":"Game %d","positive":20000,"negative":0}`, appID, appID, appID)
+	}
+	return body + "}"
+}
+
+// TestFetchAllPastTheEndErrorAfterShortPagesSucceeds reproduces
+// the live SteamSpy catalog shape (pages of 1000, 942, then 10
+// entries) where the past-the-end page answers HTTP 500, the
+// overloaded plain-text page, or an empty object instead of
+// entries. Fetching must succeed with all 1952 collected entries,
+// and the past-the-end page must be probed exactly once — never
+// retried at the 60 s request=all pace.
+func TestFetchAllPastTheEndErrorAfterShortPagesSucceeds(t *testing.T) {
+	pastEnd := map[string]func(http.ResponseWriter){
+		"http 500": func(w http.ResponseWriter) { w.WriteHeader(http.StatusInternalServerError) },
+		"overload html": func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, "Connection failed: Too many connections")
+		},
+		"empty page": func(w http.ResponseWriter) { fmt.Fprint(w, `{}`) },
+	}
+	for name, answerPastEnd := range pastEnd {
+		t.Run(name, func(t *testing.T) {
+			var requested []int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var page int
+				_, err := fmt.Sscanf(r.URL.Query().Get("page"), "%d", &page)
+				require.NoError(t, err)
+				requested = append(requested, page)
+				switch page {
+				case 0:
+					fmt.Fprint(w, steamSpyPageJSON(1, 1000))
+				case 1:
+					fmt.Fprint(w, steamSpyPageJSON(1001, 942))
+				case 2:
+					fmt.Fprint(w, steamSpyPageJSON(1943, 10))
+				default:
+					answerPastEnd(w)
+				}
+			}))
+			defer server.Close()
+
+			games, err := testCatalogClient(server.URL).FetchAll(context.Background())
+			require.NoError(t, err)
+			assert.Len(t, games, 1952, "1000 + 942 + 10 entries collected before the past-the-end page")
+			assert.Equal(t, []int{0, 1, 2, 3}, requested,
+				"the past-the-end page is probed once, never retried")
+		})
+	}
+}
+
+func TestFetchAllErrorAfterFullPageStillFails(t *testing.T) {
+	// A full page means more data is expected, so an error on the
+	// next page is a real catalog failure (retried, then the
+	// FetchPopularCatalog cache fallback applies), not the end of
+	// the catalog.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "0":
+			fmt.Fprint(w, steamSpyPageJSON(1, 1000))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	c := testCatalogClient(server.URL)
+	c.HTTP.MaxRetries = 1
+	_, err := c.FetchAll(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SteamSpy page 1")
+}
+
+func TestFetchAllCancelledProbeStillFails(t *testing.T) {
+	// Cancellation during the past-the-end probe must propagate,
+	// never masquerade as end-of-catalog: shutdown stays visible
+	// (and FetchPopularCatalog never serves cache on cancel).
+	ctx, cancel := context.WithCancel(context.Background())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "0":
+			fmt.Fprint(w, steamSpyPageJSON(1, 10)) // short page: next is the probe
+		default:
+			cancel()
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	_, err := testCatalogClient(server.URL).FetchAll(ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SteamSpy page 1",
+		"the probe error propagates instead of being treated as end-of-catalog")
+}
+
 func TestNewClientDefaultsAndInjectableBaseURL(t *testing.T) {
 	assert.Equal(t, catalog.DefaultBaseURL, catalog.NewClient("").HTTP.BaseURL,
 		"empty base URL selects the real SteamSpy host used by main")
