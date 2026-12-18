@@ -140,6 +140,20 @@ func New(baseURL string) *Client {
 // transient failures — always spaced by MinInterval/backoff, never
 // faster than the client's polite rate allows.
 func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out any) error {
+	return c.getJSON(ctx, path, query, out, c.effectiveMaxRetries())
+}
+
+// GetJSONOnce is GetJSON with no retries: exactly one attempt,
+// still throttled by MinInterval. It exists for callers that probe
+// a page they expect to be past the end of a listing, where a
+// failure is itself the answer — retrying it (spaced a minute
+// apart at SteamSpy's request=all rate) would only burn minutes
+// re-asking a question the server already answered.
+func (c *Client) GetJSONOnce(ctx context.Context, path string, query url.Values, out any) error {
+	return c.getJSON(ctx, path, query, out, 0)
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out any, maxRetries int) error {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("httpclient: base URL is required")
 	}
@@ -149,7 +163,7 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out
 	}
 
 	var lastErr error
-	attempts := c.effectiveMaxRetries() + 1
+	attempts := maxRetries + 1
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("GET %s: %w", path, err)
