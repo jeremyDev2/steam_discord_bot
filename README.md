@@ -6,7 +6,7 @@
 
 ![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)
 ![discordgo](https://img.shields.io/badge/Discord%20API-discordgo-5865F2)
-![Status](https://img.shields.io/badge/status-ticket%2005%20failure%20handling-brightgreen)
+![Status](https://img.shields.io/badge/status-tickets%2001%E2%80%9306%20done-brightgreen)
 
 </div>
 
@@ -14,7 +14,7 @@
 
 The full product and implementation specification lives in [SPEC.md](SPEC.md), and the incremental build plan in [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/).
 
-> **Current status:** Tickets 01–05 are implemented — the bot starts, validates its config, connects to Discord, registers the slash commands, answers `/help`, `/refresh-catalog` refreshes the popular paid-games catalog (SteamSpy ≥ 10,000 reviews, confirmed against Steam appdetails in UAH/USD) into the persisted `state.json`, `/digest` posts a digest of new/deepened discounts to the configured channel (top 15 normally, 20 on the first digest, no cap with `full: true`), advancing its reported-state only after the post succeeds, and the in-process scheduler fires that same digest path automatically **every Monday at 09:00 Europe/Kyiv** (DST-correct via the IANA timezone, catalog refreshed first, and the scheduled slot persisted in `state.json` so a restart never double-posts the same week). If a scan is rate-limited by Steam (HTTP 429) or otherwise fails partway — after polite retries with exponential backoff — the bot posts a short channel notice instead of a partial digest, advances no reported-state, and `/rescan` retries the pending digest when you are ready (see [Roadmap](#-roadmap)).
+> **Current status:** Tickets 01–06 are implemented — the bot starts, validates its config, connects to Discord, registers the slash commands, answers `/help`, `/refresh-catalog` refreshes the popular paid-games catalog (SteamSpy ≥ 10,000 reviews, confirmed against Steam appdetails in UAH/USD) into the persisted `state.json`, `/digest` posts a digest of new/deepened discounts to the configured channel (top 15 normally, 20 on the first digest, no cap with `full: true`), advancing its reported-state only after the post succeeds, and the in-process scheduler fires that same digest path automatically **every Monday at 09:00 Europe/Kyiv** (DST-correct via the IANA timezone, catalog refreshed first, and the scheduled slot persisted in `state.json` so a restart never double-posts the same week). If a scan is rate-limited by Steam (HTTP 429) or otherwise fails partway — after polite retries with exponential backoff — the bot posts a short channel notice instead of a partial digest, advances no reported-state, and `/rescan` retries the pending digest when you are ready. Packaging is done too: a multi-stage [`Dockerfile`](Dockerfile) builds a small static binary, [`docker-compose.yml`](docker-compose.yml) runs it with state in a named volume, and the bot is ready for the Oracle Cloud Always Free VM described below — plus an opt-in live smoke test and an enforced ≥80% coverage gate (see [Testing](#-testing)).
 
 ---
 
@@ -24,6 +24,8 @@ The full product and implementation specification lives in [SPEC.md](SPEC.md), a
 - [💬 Slash Commands](#-slash-commands)
 - [⚙️ Configuration](#-configuration)
 - [🚀 Quick Start](#-quick-start)
+- [☁️ Deploying on Oracle Cloud Always Free](#-deploying-on-oracle-cloud-always-free)
+- [🌐 Appendix: Free Hosting Options](#-appendix-free-hosting-options)
 - [🧪 Testing](#-testing)
 - [🗂️ Project Structure](#-project-structure)
 - [🛣️ Roadmap](#-roadmap)
@@ -72,7 +74,7 @@ cp .env.example .env
 | `DISCORD_TOKEN` | ✅ Yes | — | Bot token from the Discord Developer Portal. **Secret** — never commit it, share it, or log it. |
 | `CHANNEL_ID` | ✅ Yes | — | ID of the Discord channel the digest posts to (numeric snowflake). |
 | `OWNER_USER_ID` | ✅ Yes | — | *Your* Discord user ID — the only user allowed to run commands (numeric snowflake). |
-| `DATA_DIR` | No | `./data` | Directory holding the bot's `state.json`. Created automatically at startup. In Docker this will be `/data`. |
+| `DATA_DIR` | No | `./data` | Directory holding the bot's `state.json`. Created automatically at startup. Docker Compose forces this to `/data` (the named volume) regardless of what `.env` says — see [`docker-compose.yml`](docker-compose.yml). |
 | `TIMEZONE` | No | `Europe/Kyiv` | IANA timezone name used for the weekly Monday 09:00 digest. |
 
 Startup validates everything up front: a missing or invalid required value exits immediately with an error naming the variable (never its secret value), before the bot ever connects to Discord.
@@ -85,8 +87,12 @@ Startup validates everything up front: a missing or invalid required value exits
 
 ### Prerequisites
 
-- **Go 1.24+** (see the `go` directive in [`go.mod`](go.mod)) — check with `go version`
-- A Discord account and a private server to invite the bot to
+Pick one way to run the bot — you don't need both:
+
+- **Docker + Docker Compose** (recommended; steps 4A below) — check with `docker compose version`
+- **Go 1.24+** (see the `go` directive in [`go.mod`](go.mod); step 4B below) — check with `go version`
+
+Either way you'll need a Discord account and a private server to invite the bot to.
 
 ### 1. Create the Discord application & bot
 
@@ -110,21 +116,90 @@ Startup validates everything up front: a missing or invalid required value exits
 
 Full setup notes: [SPEC.md §7.2](SPEC.md#72-discord-application-setup-owner-one-time).
 
-### 4. Configure and run locally
+### 4. Configure, then run — Docker or plain Go
+
+First create your config (same file for both options):
+
+```sh
+cp .env.example .env        # fill in DISCORD_TOKEN, CHANNEL_ID, OWNER_USER_ID
+```
+
+#### Option A — Docker Compose (recommended)
+
+```sh
+docker compose up -d --build   # build the image and start the bot in the background
+docker compose logs -f         # watch structured startup logs (Ctrl+C only stops watching)
+```
+
+Inside the container the bot writes `state.json` to `/data`, which Compose mounts as the **named volume `bot-data`** — so your catalog and reported-discount history survive restarts, rebuilds, and container replacement. Stopping with `docker compose down` keeps the volume; `docker compose down -v` deletes it (and the state with it) — only use that when you truly want a first-run reset. Compose forces `DATA_DIR=/data` for you, whatever `.env` says, and passes the rest of `.env` through untouched. No ports are published: the bot only dials out to Discord and Steam.
+
+#### Option B — plain Go (no Docker)
 
 The bot reads its environment directly (it doesn't parse `.env` itself), so load the file into your shell first:
 
 ```sh
-cp .env.example .env        # fill in DISCORD_TOKEN, CHANNEL_ID, OWNER_USER_ID
 set -a; source .env; set +a # load .env into this shell session
 go run ./cmd/steam-bot
 ```
 
-You'll see structured logs as it validates config, connects to the gateway, and registers the four global slash commands. Stop it with `Ctrl+C`.
+You'll see the same structured logs as it validates config, connects to the gateway, and registers the four global slash commands. Stop it with `Ctrl+C`; state lives in `./data/state.json` on your machine.
 
 ### 5. Try it in Discord
 
 Run `/help` in the server — only the configured owner gets the answer; anyone else gets an ephemeral denial. (New global commands can take up to an hour to appear everywhere in Discord — that's normal.)
+
+---
+
+## ☁️ Deploying on Oracle Cloud Always Free
+
+The production home for this bot is a free-tier Oracle Cloud VM running the same Docker Compose setup from [Quick Start](#-quick-start) — no code changes, just a server that stays on. Shape and capacity availability vary by region and over time; pick any available **Always Free** shape with an Ubuntu image.
+
+1. **Create the VM** in the Oracle Cloud console (Always Free compartment/shape, Ubuntu image), then SSH in as the default user (`ubuntu` on Ubuntu images). Note your SSH key path — you'll reuse it for `scp`/`ssh` below.
+2. **Install Docker Engine + the Compose plugin** following the official [Docker Engine on Ubuntu](https://docs.docker.com/engine/install/ubuntu/) guide (add Docker's apt repository, then install `docker-ce`, `docker-ce-cli`, `containerd.io`, and the `docker-compose-plugin`). Verify with `docker compose version`, then add yourself to the docker group and re-login so you can run Docker without `sudo`:
+   ```sh
+   sudo usermod -aG docker "$USER"
+   # log out and back in, then:
+   docker run --rm hello-world
+   ```
+3. **Get the code and config onto the server:**
+   ```sh
+   git clone <this-repo-url> steam_discord_bot
+   cd steam_discord_bot
+   cp .env.example .env   # fill in DISCORD_TOKEN, CHANNEL_ID, OWNER_USER_ID on the server
+   chmod 600 .env         # keep the token readable only by you
+   ```
+   (Copying `.env` with `scp` from your machine works too — just never commit it anywhere.)
+4. **Do not open inbound ports for the bot.** It needs none: only outbound HTTPS/WebSocket to Discord and Steam. Leave the VM's security list / firewall inbound rules at their defaults.
+5. **Start it:**
+   ```sh
+   docker compose up -d --build
+   docker compose logs -f   # expect: state loaded → bot connected → slash commands registered
+   ```
+   Then run `/help` and `/digest` in Discord to confirm end-to-end behaviour.
+6. **Updates and backups:**
+   ```sh
+   git pull && docker compose up -d --build   # update: state survives in the bot-data volume
+   docker volume ls                            # inspect the volume
+   docker compose cp steam-bot:/data/state.json ./state-backup.json   # back up state before risky changes
+   docker compose restart                      # quick bounce without rebuilding
+   ```
+
+> ⚠️ The `bot-data` volume is where the “already reported” history lives. If you ever run `docker compose down -v`, that history is gone and the next digest behaves like a first run. Back up `state.json` first (step 6).
+
+---
+
+## 🌐 Appendix: Free Hosting Options
+
+Why not just host it anywhere free? Two hard requirements shape the answer: slash commands need a **long-lived gateway connection** (only an always-on process can receive them), and the no-repeat history needs a **persistent disk**. Options that lack either can't run this bot as-is:
+
+| Option | Slash commands? | State persistence | Caveats |
+|---|---|---|---|
+| **Oracle Cloud Always Free VM + Docker Compose (this README's primary target)** | ✅ Yes — long-lived gateway process | ✅ Named Docker volume (`/data`) holds `state.json` | Free shapes/capacity vary by region; the VM is yours to patch and monitor. Best fit for this design. |
+| GitHub Actions scheduled workflow | ❌ No — a scheduled job has no gateway connection, so `/digest`, `/rescan`, etc. cannot work | ⚠️ Awkward — artifacts/cache are ephemeral; state would need committing back to the repo or an external store | Schedules are best-effort and can be delayed; jobs have time limits; the token would live in Actions secrets. Viable only for a redesigned post-only variant (weekly one-shot REST digest, no slash commands). |
+| Serverless jobs (e.g. Cloud Run Jobs) + external scheduler | ❌ No, for the same gateway reason | ❌ No persistent local disk between runs — state must live in object storage/a database you wire up | Adds a storage service plus scheduler plumbing, and still can't serve slash commands without a separate always-on service — at which point the free VM is simpler. |
+| Always-on home machine / Raspberry Pi (local Docker) | ✅ Yes | ✅ Local volume | Power, home internet, and hardware are your responsibility; fine for development, less robust as the production home. |
+
+Rule of thumb: anything that isn't an always-on process can't receive slash commands, and anything without a persistent volume can't keep the no-repeat history. That's why the Always Free VM is the primary target — the GitHub Actions route is worth knowing about, but it means redesigning the bot, not just redeploying it.
 
 ---
 
@@ -133,12 +208,23 @@ Run `/help` in the server — only the configured owner gets the answer; anyone 
 The default suite is fully hermetic: no network, no real tokens, no live APIs.
 
 ```sh
-go test ./...        # run all tests (config, owner auth, /help, catalog, price scan, state, digest, pipeline…)
-go vet ./...         # static checks
-go test -cover ./... # coverage per package
+go test ./...              # run all tests (config, owner auth, /help, catalog, price scan, state, digest, pipeline…)
+go vet ./...               # static checks
+go test -cover ./...       # coverage per package
+./scripts/coverage.sh      # full suite + enforce the ≥80% total-coverage gate (below)
 ```
 
-Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). Failure handling is covered the same way: fake servers returning HTTP 429 (always, transiently, and mid-scan) verify the channel notice, that no partial digest posts and no state advances, that logs never leak response bodies, and that `/rescan` completes the pending digest once the fake recovers. An opt-in live smoke test against the real Steam/Discord APIs arrives with ticket 06.
+**Coverage gate:** `./scripts/coverage.sh` runs the whole suite with `-count=1`, computes total statement coverage from the profile, prints it, and exits non-zero if it drops below **80%** — so a coverage regression breaks the gate instead of slipping by. (The suite currently sits at ~84–85% total; `cmd/steam-bot` wiring counts toward the total at 0%, which is why the honest total is below every library package's number.)
+
+Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). Failure handling is covered the same way: fake servers returning HTTP 429 (always, transiently, and mid-scan) verify the channel notice, that no partial digest posts and no state advances, that logs never leak response bodies, and that `/rescan` completes the pending digest once the fake recovers.
+
+**Opt-in live smoke test** ([`internal/livesmoke`](internal/livesmoke)): the one test that hits the real APIs, gated behind an environment flag and **skipped in the default `go test ./...` run**:
+
+```sh
+LIVE_SMOKE=1 go test ./internal/livesmoke/ -run TestLiveSmoke -v
+```
+
+It fetches the first real SteamSpy catalog page, asks the real Steam appdetails API about two well-known paid games (Portal = 400, Portal 2 = 620) in both `cc=ua` and `cc=us`, and — if `DISCORD_TOKEN`/`CHANNEL_ID` are also in your environment — verifies Discord authentication **read-only** (`GET /users/@me` and the channel fetch; it posts nothing, ever). Run it manually before a release to catch real-world API drift; never in the default suite, where live calls would be slow, credentialed, and flaky by nature (see [SPEC.md §5.4–5.5](SPEC.md#54-live-smoke-test-opt-in)).
 
 ---
 
@@ -156,7 +242,12 @@ Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup as
 │   ├── digest/                # Pure digest rules: selection, sort/cap, format, chunk
 │   ├── pipeline/              # Shared catalog→price-scan→state pipeline (/refresh-catalog, /digest, weekly digest)
 │   ├── scheduler/             # Monday 09:00 timer: next-run maths (DST-safe) + run loop
+│   ├── livesmoke/             # Opt-in LIVE_SMOKE=1 live test (skipped by default; no production code)
 │   └── bot/                   # Slash commands, owner check, dispatch, Discord adapter
+├── scripts/coverage.sh      # Coverage gate: full suite, fails below 80% total coverage
+├── Dockerfile               # Multi-stage build → small static binary (Alpine + CA certs)
+├── docker-compose.yml       # One service, .env, named volume at /data, restart unless-stopped
+├── .dockerignore            # Keeps .env, .git, and local data out of the image
 ├── .scratch/steam-sales-bot/  # Tracer-bullet tickets (the build plan)
 ├── .env.example               # Every configuration variable, with placeholders
 ├── SPEC.md                    # The full specification — start here to understand the bot
@@ -178,14 +269,14 @@ The bot is built ticket by ticket, each one a runnable slice:
 | 03 | Digest engine and `/digest` (selection, sorting, caps, formatting, chunking) | ✅ Done |
 | 04 | Weekly scheduler — automatic Monday 09:00 Europe/Kyiv digest | ✅ Done |
 | 05 | Failure handling, rate-limit notice, and `/rescan` | ✅ Done |
-| 06 | Docker deployment, docs, live smoke test, coverage gate | ⏳ Planned |
+| 06 | Docker deployment, docs, live smoke test, coverage gate | ✅ Done |
 
-Ticket details: [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/). The end state targets Docker Compose on an Oracle Cloud Always Free VM — see [SPEC.md §7.3–7.4](SPEC.md#73-local-development-and-deployment-concise).
+Ticket details: [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/). The bot is packaged for its target end state — Docker Compose on an Oracle Cloud Always Free VM (see [Deploying on Oracle Cloud Always Free](#-deploying-on-oracle-cloud-always-free) and [SPEC.md §7.3–7.4](SPEC.md#73-local-development-and-deployment-concise)).
 
 ---
 
 ## 📄 License & Status
 
-- **Status:** Personal project, in active development from the ticket plan above. Tickets 01–05 are in: config, connection, registration, authorisation, `/help`, the SteamSpy catalog + Steam price scan pipeline, persisted state, the `/digest` posting path, the automatic Monday 09:00 Europe/Kyiv scheduler, and all-or-nothing failure handling with rate-limit/scan-failed channel notices and `/rescan` all work end to end.
+- **Status:** Personal project, in active development from the ticket plan above. Tickets 01–06 are in: config, connection, registration, authorisation, `/help`, the SteamSpy catalog + Steam price scan pipeline, persisted state, the `/digest` posting path, the automatic Monday 09:00 Europe/Kyiv scheduler, all-or-nothing failure handling with rate-limit/scan-failed channel notices and `/rescan`, plus Docker/Compose deployment (named-volume state, Oracle Cloud Always Free runbook), an opt-in live smoke test, and an enforced ≥80% coverage gate — all working end to end.
 - **License:** No license file yet — add one before any public release. Until then, treat the code as all-rights-reserved and ask before reusing it.
 - **Spec:** [SPEC.md](SPEC.md) is the source of truth for behavior; where code and spec disagree, the spec wins (or the deviation is recorded in the PR).

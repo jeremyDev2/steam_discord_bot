@@ -1,0 +1,31 @@
+# Steam Sales Bot — one long-running service.
+#
+# Usage:
+#   cp .env.example .env   # then fill in DISCORD_TOKEN / CHANNEL_ID / OWNER_USER_ID
+#   docker compose up -d --build
+#   docker compose logs -f
+#
+# The bot publishes no ports: it only makes outbound connections
+# (Discord gateway + Steam APIs), so nothing inbound is needed.
+
+services:
+  steam-bot:
+    build: .
+    image: steam-discord-bot:latest
+    container_name: steam-bot
+    env_file:
+      - .env
+    environment:
+      # Force state into the named volume below. This overrides any
+      # DATA_DIR in .env (the example uses ./data, which inside the
+      # container would be throwaway image filesystem, not the volume).
+      DATA_DIR: /data
+    volumes:
+      # Named volume: state.json (catalog + reported discounts)
+      # survives `docker compose down`, container replacement, and
+      # image rebuilds. Only `docker compose down -v` deletes it.
+      - bot-data:/data
+    restart: unless-stopped
+
+volumes:
+  bot-data:

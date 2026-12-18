@@ -1,0 +1,16 @@
+# Secrets and VCS metadata — never in the image
+.git
+.env
+.env.*
+!.env.example
+
+# Local bot state (the container uses the /data volume instead)
+data/
+
+# Ticket plan / docs — not needed to build the binary
+.scratch/
+
+# Local build and test artifacts
+/steam-bot
+coverage.out
+*.log
