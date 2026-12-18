@@ -38,6 +38,19 @@ type DigestResult struct {
 	First bool
 	// Full reports that the caller asked for no cap.
 	Full bool
+	// Scheduled reports that this run was the automatic weekly
+	// digest (RunScheduledDigest), as opposed to a manual
+	// /digest. Both share the exact same scan/select/post core.
+	Scheduled bool
+	// ScheduledFor is the Monday 09:00 instant this scheduled
+	// run was for (zero for manual runs).
+	ScheduledFor time.Time
+	// AlreadyRan reports that the persisted state showed this
+	// scheduled slot (or a later one) had already completed, so
+	// the run was skipped without scanning or posting — the
+	// restart guard. It is only ever true together with
+	// Scheduled, and Shown/MessagesSent stay zero then.
+	AlreadyRan bool
 }
 
 // RunDigest scans the catalog for current discounts, selects the
@@ -55,13 +68,66 @@ type DigestResult struct {
 // The scan runs under the same mutex as RefreshCatalog, so a
 // digest and a refresh can never overlap.
 func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSender, channelID string) (DigestResult, error) {
+	return s.runDigest(ctx, digestRunOptions{full: full, sender: sender, channelID: channelID})
+}
+
+// RunScheduledDigest is the weekly scheduler's entry point: the
+// same digest /digest posts, for one scheduled slot (a Monday
+// 09:00 in the scheduler's timezone).
+//
+// Two differences from a manual run, both from SPEC.md:
+//
+//   - The catalog is always refreshed from SteamSpy first
+//     (§4.3: refreshed automatically before each weekly digest),
+//     even when one is persisted. The fetch is inlined under the
+//     lock we already hold rather than calling RefreshCatalog,
+//     which would take the scan lock again and scan twice.
+//   - Idempotency across restarts: if the persisted
+//     last-scheduled slot is this slot or later, the run is
+//     skipped (AlreadyRan) before any scan or post. Otherwise
+//     the slot is stamped into state in the same atomic Replace
+//     that advances the reported-discount records — only after
+//     the post succeeded, so a failed scan/post leaves the slot
+//     unstamped and a later retry (or restart) may run it. An
+//     empty-but-successful digest also stamps the slot, so it
+//     is not re-attempted until next week.
+//
+// The check runs inside the scan lock, against the same snapshot
+// the run then uses, so a manual scan interleaving cannot race
+// it. A scan already in flight returns ErrAlreadyRunning, and
+// the scheduler simply skips that week (§4.8).
+func (s *Service) RunScheduledDigest(ctx context.Context, scheduledFor time.Time, sender bot.MessageSender, channelID string) (DigestResult, error) {
+	if scheduledFor.IsZero() {
+		return DigestResult{}, fmt.Errorf("pipeline: a scheduled digest time is required")
+	}
+	return s.runDigest(ctx, digestRunOptions{
+		sender: sender, channelID: channelID,
+		scheduledFor: scheduledFor, refreshCatalog: true,
+	})
+}
+
+// digestRunOptions selects the flavour of one digest run. The
+// zero scheduledFor means "manual" (/digest); a set scheduledFor
+// means the weekly scheduler owns this run.
+type digestRunOptions struct {
+	full           bool
+	sender         bot.MessageSender
+	channelID      string
+	scheduledFor   time.Time // zero for manual runs
+	refreshCatalog bool      // scheduled runs always refresh (§4.3)
+}
+
+// runDigest is the one digest core shared by /digest and the
+// weekly scheduler — there is intentionally no second copy of
+// the scan/select/post/persist logic anywhere.
+func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestResult, error) {
 	if s.steam == nil || s.store == nil {
 		return DigestResult{}, fmt.Errorf("pipeline: steam client and store are required")
 	}
-	if sender == nil {
+	if opts.sender == nil {
 		return DigestResult{}, fmt.Errorf("pipeline: a message sender is required to post a digest")
 	}
-	if strings.TrimSpace(channelID) == "" {
+	if strings.TrimSpace(opts.channelID) == "" {
 		return DigestResult{}, fmt.Errorf("pipeline: a channel ID is required to post a digest")
 	}
 	if !s.scanMu.TryLock() {
@@ -69,23 +135,46 @@ func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSe
 	}
 	defer s.scanMu.Unlock()
 
+	scheduled := !opts.scheduledFor.IsZero()
 	start := time.Now()
 	prev := s.store.Snapshot()
 	isFirst := !prev.HasCompletedFirstDigest
-	s.logger.Info("digest starting", "full", full, "first", isFirst)
+
+	// Restart guard, before any scanning or posting: this slot
+	// (or a later one — e.g. the clock stepped backwards after a
+	// successful run) is already on record.
+	if scheduled && prev.LastScheduledDigestAt != nil && !prev.LastScheduledDigestAt.Before(opts.scheduledFor) {
+		s.logger.Info("scheduled digest skipped: already ran for this slot",
+			"scheduled_for", opts.scheduledFor.Format(time.RFC3339),
+			"last_scheduled_digest_at", prev.LastScheduledDigestAt.Format(time.RFC3339))
+		return DigestResult{Scheduled: true, ScheduledFor: opts.scheduledFor, AlreadyRan: true}, nil
+	}
+
+	if scheduled {
+		s.logger.Info("scheduled digest starting",
+			"scheduled_for", opts.scheduledFor.Format(time.RFC3339), "first", isFirst)
+	} else {
+		s.logger.Info("digest starting", "full", opts.full, "first", isFirst)
+	}
 
 	games := prev.Catalog
-	if len(games) == 0 {
-		// No persisted catalog yet: refresh it first, exactly as
-		// /refresh-catalog would, then scan the fresh list. This
-		// is inlined rather than calling RefreshCatalog because
+	if opts.refreshCatalog || len(games) == 0 {
+		// Fetch a fresh popular catalog, then scan just that
+		// list (scanPrices confirms paid base games). This is
+		// inlined rather than calling RefreshCatalog because
 		// that method takes the scan lock we already hold (and
 		// would persist state before the digest posts).
 		if s.catalog == nil {
+			if opts.refreshCatalog {
+				return DigestResult{}, fmt.Errorf("scheduled digest: no catalog source configured to refresh the catalog")
+			}
 			return DigestResult{}, fmt.Errorf("digest: no persisted catalog and no catalog source configured")
 		}
 		popular, err := s.catalog.FetchPopularCatalog(ctx)
 		if err != nil {
+			if scheduled {
+				return DigestResult{}, fmt.Errorf("scheduled digest: fetch SteamSpy catalog: %w", err)
+			}
 			return DigestResult{}, fmt.Errorf("digest: fetch SteamSpy catalog: %w", err)
 		}
 		games = popular
@@ -118,13 +207,15 @@ func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSe
 		})
 	}
 
-	plan := digest.Build(entries, prev.LastReportedDiscountPercent, full, isFirst)
+	plan := digest.Build(entries, prev.LastReportedDiscountPercent, opts.full, isFirst)
 	result := DigestResult{
 		Shown:          len(plan.Shown),
 		CandidateCount: len(plan.Candidates),
 		LeftOut:        plan.LeftOut,
 		First:          isFirst,
-		Full:           full,
+		Full:           opts.full,
+		Scheduled:      scheduled,
+		ScheduledFor:   opts.scheduledFor,
 	}
 
 	if len(plan.Shown) > 0 {
@@ -133,10 +224,10 @@ func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSe
 			if err := ctx.Err(); err != nil {
 				return result, fmt.Errorf("digest: %w", err)
 			}
-			if err := sender.SendMessage(channelID, chunk); err != nil {
+			if err := opts.sender.SendMessage(opts.channelID, chunk); err != nil {
 				s.logger.Error("digest post failed; reported state not advanced",
 					"chunk", i+1, "chunks", len(chunks), "error", err)
-				return result, fmt.Errorf("digest: post message %d of %d to channel %s: %w", i+1, len(chunks), channelID, err)
+				return result, fmt.Errorf("digest: post message %d of %d to channel %s: %w", i+1, len(chunks), opts.channelID, err)
 			}
 			result.MessagesSent++
 		}
@@ -144,16 +235,23 @@ func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSe
 	}
 
 	// Every chunk posted (or there was nothing to post): now —
-	// and only now — the state may advance.
-	next := nextStateAfterDigest(prev, scanned, plan.Shown)
+	// and only now — the state may advance. For a scheduled run
+	// the same atomic write also stamps the slot, so the
+	// reported records and the restart guard can never disagree.
+	next := nextStateAfterDigest(prev, scanned, plan.Shown, opts.scheduledFor)
 	if err := s.store.Replace(next); err != nil {
 		return result, fmt.Errorf("digest: persist state: %w", err)
 	}
 
-	s.logger.Info("digest finished",
+	finishArgs := []any{
 		"candidates", result.CandidateCount, "shown", result.Shown,
 		"left_out", result.LeftOut, "messages_sent", result.MessagesSent,
-		"duration", time.Since(start))
+		"duration", time.Since(start),
+	}
+	if scheduled {
+		finishArgs = append(finishArgs, "scheduled_for", opts.scheduledFor.Format(time.RFC3339))
+	}
+	s.logger.Info("digest finished", finishArgs...)
 	return result, nil
 }
 
@@ -169,8 +267,12 @@ func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSe
 //     qualified scan, lose their record, so their next sale
 //     counts as new;
 //   - has_completed_first_digest flips true once a digest with
-//     entries was actually posted, and only then.
-func nextStateAfterDigest(prev state.State, scanned []ScannedGame, shown []digest.Entry) state.State {
+//     entries was actually posted, and only then;
+//   - for a scheduled run (scheduledFor set), the slot is
+//     stamped as last_scheduled_digest_at. Manual runs pass a
+//     zero time and leave the previous stamp untouched (Clone
+//     already carried it over).
+func nextStateAfterDigest(prev state.State, scanned []ScannedGame, shown []digest.Entry, scheduledFor time.Time) state.State {
 	next := prev.Clone()
 	next.Catalog = make([]catalog.Game, 0, len(scanned))
 	for _, g := range scanned {
@@ -179,6 +281,10 @@ func nextStateAfterDigest(prev state.State, scanned []ScannedGame, shown []diges
 	next.LastReportedDiscountPercent = nextReportedRecords(prev.LastReportedDiscountPercent, scanned, shown)
 	if len(shown) > 0 {
 		next.HasCompletedFirstDigest = true
+	}
+	if !scheduledFor.IsZero() {
+		stamp := scheduledFor
+		next.LastScheduledDigestAt = &stamp
 	}
 	return next
 }

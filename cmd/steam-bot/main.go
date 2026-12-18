@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 	// Embeds the IANA timezone database into the binary, so
 	// time.LoadLocation("Europe/Kyiv") also works in a minimal
 	// container with no system tzdata installed (SPEC.md §4.9).
@@ -27,6 +28,7 @@ import (
 	"github.com/jeremyDev2/steam_discord_bot/internal/catalog"
 	"github.com/jeremyDev2/steam_discord_bot/internal/config"
 	"github.com/jeremyDev2/steam_discord_bot/internal/pipeline"
+	"github.com/jeremyDev2/steam_discord_bot/internal/scheduler"
 	"github.com/jeremyDev2/steam_discord_bot/internal/state"
 	"github.com/jeremyDev2/steam_discord_bot/internal/steam"
 )
@@ -94,10 +96,13 @@ func run(logger *slog.Logger) error {
 	steamClient := steam.NewClient("")
 	steamClient.HTTP.Logger = logger
 	scanService := pipeline.New(steamSpy, steamClient, store, logger)
+	// One sender adapter shared by /digest and the scheduler:
+	// both post through the exact same path.
+	sender := bot.NewDiscordSender(session)
 
 	b := bot.New(cfg.OwnerUserID, bot.NewDiscordResponder(session), logger)
 	b.Register("refresh-catalog", scanService.RefreshCatalogHandler())
-	b.Register("digest", scanService.DigestHandler(bot.NewDiscordSender(session), cfg.ChannelID))
+	b.Register("digest", scanService.DigestHandler(sender, cfg.ChannelID))
 	session.AddHandler(b.Handle)
 
 	// 5. Register the slash commands once the gateway says Ready:
@@ -132,8 +137,29 @@ func run(logger *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// 7. Weekly scheduler (ticket 04): an in-process timer that
+	//    fires pipeline.RunScheduledDigest every Monday 09:00 in
+	//    the configured timezone — the same sender, scan and
+	//    posting path as /digest, plus the persisted-slot guard
+	//    that makes restarts idempotent. It runs on the shutdown
+	//    context, so Ctrl+C / SIGTERM stops it with the bot.
+	weekly := scheduler.New(cfg.Location, logger,
+		func(ctx context.Context, scheduledFor time.Time) (bool, error) {
+			result, err := scanService.RunScheduledDigest(ctx, scheduledFor, sender, cfg.ChannelID)
+			return result.AlreadyRan, err
+		})
+	schedulerDone := make(chan error, 1)
+	go func() { schedulerDone <- weekly.Run(ctx) }()
+
 	<-ctx.Done()
 
-	logger.Info("shutdown signal received, closing Discord session")
+	logger.Info("shutdown signal received, stopping scheduler and closing Discord session")
+	// The context is already cancelled, so the scheduler exits
+	// promptly (an in-flight run aborts via its context). Wait
+	// for it before closing the session it posts through.
+	if err := <-schedulerDone; err != nil {
+		return fmt.Errorf("weekly scheduler: %w", err)
+	}
 	return session.Close()
 }

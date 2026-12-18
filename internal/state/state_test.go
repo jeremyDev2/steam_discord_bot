@@ -14,6 +14,9 @@ import (
 )
 
 func sampleState() state.State {
+	// 2026-01-05 09:00 Europe/Kyiv (+02) expressed in UTC, so
+	// the DeepEqual round-trip comparisons below stay exact.
+	scheduled := time.Date(2026, 1, 5, 7, 0, 0, 0, time.UTC)
 	return state.State{
 		Version: 1,
 		Catalog: []catalog.Game{
@@ -22,6 +25,7 @@ func sampleState() state.State {
 		},
 		LastReportedDiscountPercent: map[int]int{730: 75, 570: 50},
 		HasCompletedFirstDigest:     true,
+		LastScheduledDigestAt:       &scheduled,
 		UpdatedAt:                   time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC),
 	}
 }
@@ -137,6 +141,24 @@ func TestEmptyStateMarshalsCollectionsNotNull(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"catalog": []`)
 	assert.Contains(t, string(data), `"last_reported_discount_percent": {}`)
+}
+
+func TestLastScheduledDigestAtOmittedWhenZeroAndLegacyLoadsZero(t *testing.T) {
+	// Zero stamp: the key is omitted entirely, so state files
+	// written before the scheduler existed keep their shape.
+	path := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, state.Save(path, state.EmptyState()))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "last_scheduled_digest_at")
+
+	// A pre-scheduler file (no such key) loads as "never ran".
+	legacy := filepath.Join(t.TempDir(), "legacy.json")
+	require.NoError(t, os.WriteFile(legacy,
+		[]byte(`{"version":1,"catalog":[],"last_reported_discount_percent":{},"has_completed_first_digest":true}`), 0o644))
+	loaded, err := state.Load(legacy)
+	require.NoError(t, err)
+	assert.Nil(t, loaded.LastScheduledDigestAt, "no stamp in the file means never ran")
 }
 
 func TestLoadLegacyAndEmptyObjectsNormalize(t *testing.T) {

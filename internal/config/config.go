@@ -34,7 +34,7 @@ type Config struct {
 	// Timezone is the IANA name of Timezone's location, e.g. "Europe/Kyiv".
 	Timezone string
 	// Location is Timezone loaded via time.LoadLocation. The weekly
-	// scheduler (a later ticket) computes Monday 09:00 in this location.
+	// scheduler computes Monday 09:00 in this location.
 	Location *time.Location
 }
 

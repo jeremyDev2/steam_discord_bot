@@ -6,7 +6,7 @@
 
 ![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)
 ![discordgo](https://img.shields.io/badge/Discord%20API-discordgo-5865F2)
-![Status](https://img.shields.io/badge/status-ticket%2003%20digest%20engine-brightgreen)
+![Status](https://img.shields.io/badge/status-ticket%2004%20weekly%20scheduler-brightgreen)
 
 </div>
 
@@ -14,7 +14,7 @@
 
 The full product and implementation specification lives in [SPEC.md](SPEC.md), and the incremental build plan in [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/).
 
-> **Current status:** Tickets 01–03 are implemented — the bot starts, validates its config, connects to Discord, registers the slash commands, answers `/help`, `/refresh-catalog` refreshes the popular paid-games catalog (SteamSpy ≥ 10,000 reviews, confirmed against Steam appdetails in UAH/USD) into the persisted `state.json`, and `/digest` posts a digest of new/deepened discounts to the configured channel (top 15 normally, 20 on the first digest, no cap with `full: true`), advancing its reported-state only after the post succeeds. The automatic Monday scheduler lands in ticket 04 and failure notices/`/rescan` in ticket 05 (see [Roadmap](#-roadmap)); until then `/rescan` is a safe stub that replies ephemerally and does nothing else.
+> **Current status:** Tickets 01–04 are implemented — the bot starts, validates its config, connects to Discord, registers the slash commands, answers `/help`, `/refresh-catalog` refreshes the popular paid-games catalog (SteamSpy ≥ 10,000 reviews, confirmed against Steam appdetails in UAH/USD) into the persisted `state.json`, `/digest` posts a digest of new/deepened discounts to the configured channel (top 15 normally, 20 on the first digest, no cap with `full: true`), advancing its reported-state only after the post succeeds, and the in-process scheduler now fires that same digest path automatically **every Monday at 09:00 Europe/Kyiv** (DST-correct via the IANA timezone, catalog refreshed first, and the scheduled slot persisted in `state.json` so a restart never double-posts the same week). Failure notices/`/rescan` land in ticket 05 (see [Roadmap](#-roadmap)); until then `/rescan` is a safe stub that replies ephemerally and does nothing else.
 
 ---
 
@@ -138,7 +138,7 @@ go vet ./...         # static checks
 go test -cover ./... # coverage per package
 ```
 
-Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, and `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline. An opt-in live smoke test against the real Steam/Discord APIs arrives with ticket 06.
+Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). An opt-in live smoke test against the real Steam/Discord APIs arrives with ticket 06.
 
 ---
 
@@ -154,7 +154,8 @@ Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup as
 │   ├── httpclient/            # Shared polite throttling + bounded retry/backoff
 │   ├── state/                 # JSON state file: atomic save, load on startup
 │   ├── digest/                # Pure digest rules: selection, sort/cap, format, chunk
-│   ├── pipeline/              # Shared catalog→price-scan→state pipeline (/refresh-catalog, /digest)
+│   ├── pipeline/              # Shared catalog→price-scan→state pipeline (/refresh-catalog, /digest, weekly digest)
+│   ├── scheduler/             # Monday 09:00 timer: next-run maths (DST-safe) + run loop
 │   └── bot/                   # Slash commands, owner check, dispatch, Discord adapter
 ├── .scratch/steam-sales-bot/  # Tracer-bullet tickets (the build plan)
 ├── .env.example               # Every configuration variable, with placeholders
@@ -162,7 +163,7 @@ Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup as
 └── README.md                  # You are here
 ```
 
-Reading order for a newcomer: `cmd/steam-bot/main.go` → `internal/config` → `internal/bot` → `internal/pipeline` → `internal/digest` → `internal/catalog`, `internal/steam`, `internal/state` → `SPEC.md`. Later tickets add the scheduler as a sibling package behind the same seams (see [SPEC.md §4.1](SPEC.md#41-language-style-and-package-layout)).
+Reading order for a newcomer: `cmd/steam-bot/main.go` → `internal/config` → `internal/bot` → `internal/pipeline` → `internal/scheduler` → `internal/digest` → `internal/catalog`, `internal/steam`, `internal/state` → `SPEC.md`.
 
 ---
 
@@ -175,7 +176,7 @@ The bot is built ticket by ticket, each one a runnable slice:
 | 01 | Walking skeleton: bot comes online, config validation, owner-only `/help` | ✅ Done |
 | 02 | Popular catalog (SteamSpy), price scan (Steam appdetails), `/refresh-catalog` | ✅ Done |
 | 03 | Digest engine and `/digest` (selection, sorting, caps, formatting, chunking) | ✅ Done |
-| 04 | Weekly scheduler — automatic Monday 09:00 Europe/Kyiv digest | ⏳ Planned |
+| 04 | Weekly scheduler — automatic Monday 09:00 Europe/Kyiv digest | ✅ Done |
 | 05 | Failure handling, rate-limit notice, and `/rescan` | ⏳ Planned |
 | 06 | Docker deployment, docs, live smoke test, coverage gate | ⏳ Planned |
 
@@ -185,6 +186,6 @@ Ticket details: [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issu
 
 ## 📄 License & Status
 
-- **Status:** Personal project, in active development from the ticket plan above. Tickets 01–03 are in: config, connection, registration, authorisation, `/help`, the SteamSpy catalog + Steam price scan pipeline, persisted state, and the `/digest` posting path all work end to end.
+- **Status:** Personal project, in active development from the ticket plan above. Tickets 01–04 are in: config, connection, registration, authorisation, `/help`, the SteamSpy catalog + Steam price scan pipeline, persisted state, the `/digest` posting path, and the automatic Monday 09:00 Europe/Kyiv scheduler all work end to end.
 - **License:** No license file yet — add one before any public release. Until then, treat the code as all-rights-reserved and ask before reusing it.
 - **Spec:** [SPEC.md](SPEC.md) is the source of truth for behavior; where code and spec disagree, the spec wins (or the deviation is recorded in the PR).
