@@ -14,6 +14,6 @@ func TestDiscordSenderNilSessionFailsCleanly(t *testing.T) {
 	sender := bot.NewDiscordSender(nil)
 	assert.NotNil(t, sender)
 
-	err := sender.SendMessage("123", "hello")
+	err := sender.SendMessage("123", bot.Message{Content: "hello"})
 	assert.ErrorContains(t, err, "session")
 }

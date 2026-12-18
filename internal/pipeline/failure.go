@@ -58,7 +58,7 @@ func (s *Service) postScanFailureNotice(sender bot.MessageSender, channelID stri
 	rateLimited := httpclient.IsRateLimited(scanErr)
 	s.logger.Warn("digest scan failed; posting channel notice",
 		"rate_limited", rateLimited, "notice", notice, "error", scanErr)
-	if err := sender.SendMessage(channelID, notice); err != nil {
+	if err := sender.SendMessage(channelID, bot.Message{Content: notice}); err != nil {
 		s.logger.Error("failed to post scan-failure channel notice",
 			"rate_limited", rateLimited, "channel_id", channelID, "error", err)
 	}

@@ -60,8 +60,9 @@ enough for a Go beginner to learn from and modify.
 A standalone Discord bot written in **Go**, using the
 [`discordgo`](https://github.com/bwmarrin/discordgo) library. The bot keeps a
 gateway connection to Discord (required for slash commands), runs an
-in-process weekly scheduler, and posts digests as plain-text Markdown link
-lists — no embeds.
+in-process weekly scheduler, and posts digests as a compact rich embed
+(one embed normally) with Discord's automatic Steam link-preview cards
+suppressed, so the clickable game links never spawn a preview card per game.
 
 ### 2.1 Pipeline overview
 
@@ -80,8 +81,9 @@ lists — no embeds.
                     │     discount per app → new/deepened only     │
                     │  5. Sort by total reviews desc, cap         │
                     │     (15 normal / 20 first / none if full)   │
-                    │  6. Format lines, chunk at 2000 chars,      │
-                    │     post to the configured channel           │
+                    │  6. Format lines into embeds, chunk at      │
+                    │     Discord's embed limits, post to the      │
+                    │     configured channel                       │
                     │  7. Only now advance reported-discount      │
                     │     state and persist it atomically          │
                     └─────────────────────────────────────────────┘
@@ -171,16 +173,21 @@ single Discord user whose ID is configured in `OWNER_USER_ID`.
     qualify (no minimum discount, no maximum price), so that the popularity
     and game-type filters alone decide inclusion.
 17. As the owner, I want each digest line to link the game name to its Steam
-    store page, show the discount percent, and show Steam's own formatted
-    final prices in UAH and USD, e.g.
-    `[Game Name](https://store.steampowered.com/app/<appid>/) — -75% — 249 ₴ / $5.99`,
+    store page, show the emphasized discount percent, and show Steam's own
+    formatted prices in UAH and USD — current price bold, original price
+    struck through — e.g.
+    `[Game Name](https://store.steampowered.com/app/<appid>/) — **-75%** — **249 ₴** ~~996 ₴~~ / **$5.99** ~~$19.99~~`,
     so that I can click through and compare both currencies at a glance.
-18. As the owner, I want the digest to be a plain-text Markdown link list, one
-    game per line, with no embeds or cards, so that it is readable in any
-    Discord client and copy-paste friendly.
-19. As the owner, I want long digests split across multiple Discord messages
-    at Discord's 2000-character limit without ever splitting a line, so that
-    no entry is ever mangled.
+18. As the owner, I want the digest to be one compact rich embed titled
+    "Steam Sales Digest" (Steam-blue accent, scan timestamp, and a footer
+    counting the deals shown), one game per line and no per-game cards,
+    so that it is readable in any Discord client and scan-friendly — and
+    I want Discord's automatic Steam preview cards suppressed, so the
+    links do not bury the list under a card per game.
+19. As the owner, I want long digests split across multiple embeds/messages
+    at Discord's embed limits (4096-character descriptions, 6000 combined
+    characters and at most 10 embeds per message) without ever splitting
+    a line or dropping a deal, so that no entry is ever mangled.
 20. As the owner, I want the popular-games catalog refreshed automatically
     before each weekly digest, so that the popularity filter stays current.
 21. As the owner, I want to refresh the catalog on demand with
@@ -343,8 +350,8 @@ which case the deviation and its reason belong in the commit/PR description.
   `GET https://store.steampowered.com/api/appdetails?appids=<appid>&cc=ua&l=en`
   and the same with `cc=us`.
 - Only these `price_overview` fields are needed: `initial`, `final`,
-  `final_formatted`, `discount_percent` (plus `initial_formatted` if wanted
-  for debugging; it is not displayed).
+  `final_formatted`, `discount_percent`, and `initial_formatted`
+  (the original price, displayed struck through next to the final price).
 - Qualification, applied after the catalog filter:
   1. `data.type == "game"` (excludes DLC, demos, bundles, soundtracks, …);
   2. `data.is_free == false` (excludes free-to-play);
@@ -356,9 +363,11 @@ which case the deviation and its reason belong in the commit/PR description.
   for every reported game. The discount percent is the same in both regions;
   use the UA response's `discount_percent` for selection and display, and log
   (do not fail on) a mismatch.
-- Display prices are Steam's own `final_formatted` strings used verbatim
-  (trimmed of surrounding whitespace). Never format currency ourselves —
-  locale formatting errors are thereby impossible.
+- Display prices are Steam's own formatted strings used verbatim
+  (trimmed of surrounding whitespace): `final_formatted` for the current
+  price and, when present and different, `initial_formatted` for the
+  struck-through original. Never format currency ourselves — locale
+  formatting errors are thereby impossible.
 - **Politeness and retries:** scan sequentially (simplest correct approach)
   with a conservative delay between requests (see the rate-limit
   deviation below; the interval is the `APPDETAILS_MIN_INTERVAL`
@@ -441,8 +450,9 @@ successful digest, `has_completed_first_digest` becomes true permanently.
   - first-ever digest: **20** entries;
   - `/digest` with `full: true`: **no cap** (full overrides both).
 - If candidates exceed the shown count, append one final line `+N more`
-  (N = candidates − shown) after the last entry line. It participates in
-  message chunking like any other line.
+  (N = candidates − shown) after the last entry line and summarise the
+  truncation in the embed footer (e.g. `Showing 15 of 17 games • +2 more`).
+  The line participates in embed chunking like any other line.
 - Zero candidates → send nothing to the channel (scheduled runs stay silent;
   a slash command still gets its ephemeral reply, §4.8).
 
@@ -527,23 +537,40 @@ Rules:
   all commands. A command arriving while a scan runs gets an ephemeral
   "A scan is already in progress." reply; the scheduled run simply skips if
   a manual scan is in flight.
-- **Message format:** plain text, no embeds. One game per line, exactly:
+- **Message format:** one compact rich embed (continuation embeds only when
+  Discord's limits require them), titled "Steam Sales Digest" with a
+  Steam-blue accent colour, the scan time as the embed timestamp, and a
+  footer summarising the deals shown (and any `+N more` truncation, §4.6).
+  No per-game cards/images. One game per line in the embed description,
+  exactly:
 
   ```text
-  [Game Name](https://store.steampowered.com/app/<appid>/) — -75% — 249 ₴ / $5.99
+  [Game Name](https://store.steampowered.com/app/<appid>/) — **-75%** — **249 ₴** ~~996 ₴~~ / **$5.99** ~~$19.99~~
   ```
 
-  i.e. a Markdown link to the store page, an em dash (`—`), `-<percent>%`, an
-  em dash, then `<UAH final_formatted> / <USD final_formatted>`. No header or
-  footer lines are required; the optional `+N more` line (§4.6) is the only
-  extra line.
+  i.e. a Markdown link to the store page, an em dash (`—`), the emphasized
+  `-<percent>%`, an em dash, then per region the bold current price and —
+  when Steam reported a different original — the struck-through original:
+  `<UAH final_formatted>` / `<USD final_formatted>`, each optionally
+  followed by its struck-through `initial_formatted`. A region Steam
+  returned no data for contributes nothing (single-region fallback).
+  Every digest message is sent via `ChannelMessageSendComplex` with
+  `discordgo.MessageFlagsSuppressEmbeds` (SUPPRESS_EMBEDS, 1<<2) set, so
+  Discord does not auto-render a large Steam preview card per link; the
+  explicitly attached digest embed still renders and the links stay
+  clickable. (Item 12 deviation: this replaces the original plain-text,
+  no-embeds format.)
 - Sanitize display names minimally before embedding them in Markdown link
   text: replace `[` and `]` and strip newlines (game names will not normally
   contain them, but a stray `]` would break the link).
-- **Chunking:** pack whole lines greedily into messages of at most 2000
-  characters, never splitting a line, and post them sequentially to
-  `CHANNEL_ID`. Count runes, not bytes (`len([]rune(s))`), because `—` and
-  `₴` are multi-byte in UTF-8 — a beginner-friendly detail worth a comment.
+- **Chunking:** pack whole lines greedily into embed descriptions of at
+  most 4096 characters, never splitting a line and never dropping a deal,
+  then group embeds into messages of at most 6000 combined characters
+  (title + description + footer) and at most 10 embeds, posting them
+  sequentially to `CHANNEL_ID` (plain-content notices must still fit the
+  2000-character message limit). Count runes, not bytes
+  (`len([]rune(s))`), because `—` and `₴` are multi-byte in UTF-8 — a
+  beginner-friendly detail worth a comment.
 
 ### 4.9 Scheduler
 
@@ -565,7 +592,7 @@ Rules:
 | Appdetails `success:false` / missing data for one app | Retry with the other region (`cc=ua` → `cc=us`); if both are unavailable, skip/log/count that app (history preserved) and continue the scan. |
 | Appdetails rate-limited (429) / 5xx / network, retries exhausted; malformed/unexpected response | Abort the **whole** scan. **No partial digest.** Post the channel notice. Reported-discount state does not advance. A 429 is retried only after `Retry-After` or the long capped backoff (30 s doubling to 2 min) under a client-wide cooldown, and the terminal 429's cooldown remains in force for the next attempt — bounded by the attempt limit, never unbounded spinning (§4.4 deviation). |
 | SteamSpy answers 200 with non-JSON (e.g. overloaded plain text) | Retried within the `request=all` rate limit (one request per 60s) like other transient failures; exhausted retries behave as a catalog fetch failure (cache fallback above). Exception: the single probe page after a short page (§4.3) is not retried — its failure (500/non-JSON/empty) completes the fetch with the entries collected so far. |
-| One or more chunks fail to post to Discord | Log the error with context; do not advance reported state for entries not successfully posted (a retry may re-send a chunk — an accepted v1 limitation; keep the code simple). |
+| One or more messages fail to post to Discord | Log the error with context; do not advance reported state for entries not successfully posted (a retry may re-send a message — an accepted v1 limitation; keep the code simple). |
 | Channel notice itself fails to post | Log only. |
 | Invalid/missing config at startup | Log the offending variable name, exit non-zero, never print `DISCORD_TOKEN`. |
 | Corrupt persisted state at startup | Log and exit non-zero (do not silently reset history). |
@@ -633,12 +660,16 @@ token or full `.env` contents.
 - **Sorting/capping:** review-count descending; app-ID tie-break;
   normal cap 15, first-digest cap 20, `full: true` uncapped; `+N more` count
   exact (including the "exactly at cap → no `+N more`" case).
-- **Formatting:** exact expected line for a known game/discount/prices
-  (link, em dashes, `-<percent>%`, UAH/USD formatted prices); name
-  sanitization.
-- **Chunking:** a line that lands exactly on the 2000-rune limit; multiple
-  messages when over the limit; no line ever split; multi-byte characters
-  (`—`, `₴`) counted as runes; `+N more` line chunked correctly.
+- **Formatting:** exact expected rich line for a known game/discount/prices
+  (link, em dashes, emphasized `-<percent>%`, bold UAH/USD current prices
+  with struck-through originals when Steam reports them, omitted when
+  missing/equal); name sanitization; embed title/colour/timestamp/footer
+  (including the `+N more` summary) and the SUPPRESS_EMBEDS payload flag.
+- **Chunking:** lines landing exactly on the 4096-rune embed-description
+  limit; multiple embeds/messages when over the limit; at most 6000
+  combined embed characters and 10 embeds per message; no line ever split
+  and no deal dropped; multi-byte characters (`—`, `₴`) counted as runes;
+  `+N more` line chunked correctly.
 - **Scheduling:** next-Monday-09:00 computation from representative "now"
   values — e.g. Sunday before, Monday 08:59, Monday 09:00 exactly, Monday
   09:01, Friday after — and across a Europe/Kyiv DST transition weekend.
@@ -659,10 +690,13 @@ Design seams so the pipeline is testable end-to-end offline:
   `net/http/httptest` servers serving canned SteamSpy pages and appdetails
   responses keyed by app ID and `cc` parameter.
 - The digest pipeline depends on a tiny message-sender seam
-  (`SendMessage(channelID, content string) error`), implemented in production
-  by a thin `discordgo` adapter and in tests by a fake that records messages.
-  This is the one deliberate interface in the design; it exists because
-  `discordgo` sessions talk to the real Discord API.
+  (`SendMessage(channelID, bot.Message) error`, where a message is plain
+  content — the failure notices — and/or rich embeds — the digest),
+  implemented in production by a thin `discordgo` adapter that sends via
+  `ChannelMessageSendComplex` with SUPPRESS_EMBEDS set, and in tests by a
+  fake that records messages. This is the one deliberate interface in the
+  design; it exists because `discordgo` sessions talk to the real Discord
+  API.
 
 Scenarios to cover:
 
@@ -707,7 +741,8 @@ Explicitly **not** part of this bot (v1 or later, unless re-specified):
 
 - Wishlist tracking, price alerts, or per-user subscriptions.
 - Direct messages to users; multi-user, multi-server, or multi-channel bots.
-- Rich embeds/cards/images in digest messages (plain-text Markdown only).
+- Per-game cards/images in digest messages (the digest itself is one
+  compact rich embed, §4.8).
 - A web dashboard or any HTTP server/UI.
 - Scraping Steam (or any site) — official APIs only, no scraping fallbacks.
 - Non-discount news: release announcements, reviews, upcoming/free-game
@@ -760,8 +795,8 @@ Explicitly **not** part of this bot (v1 or later, unless re-specified):
 3. Leave all **Privileged Gateway Intents** off — this bot needs none.
 4. In **OAuth2 → URL Generator**, select scopes `bot` and
    `applications.commands`, and bot permissions **View Channel** and
-   **Send Messages** (sufficient for plain-text digests; no embeds/links
-   permissions required). Open the generated URL to invite the bot to your
+   **Send Messages** and **Embed Links** (the digest posts as a rich
+   embed). Open the generated URL to invite the bot to your
    (private) server.
 5. In Discord, enable **Developer Mode** (User Settings → Advanced). Right-
    click your target channel → **Copy Channel ID** → `CHANNEL_ID` in `.env`.

@@ -82,7 +82,7 @@ func TestIntegrationRateLimitedDigestNoticeAndRescanRecovers(t *testing.T) {
 	reply := dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Scan failed: Steam rate-limited the scan — see the channel notice, try /rescan later.", reply)
 	require.Len(t, sender.sent(), 1, "exactly one channel notice, no digest")
-	assert.Equal(t, sentMessage{channelID: testChannelID, content: pipeline.RateLimitNotice}, sender.sent()[0])
+	assert.Equal(t, sentMessage{channelID: testChannelID, message: bot.Message{Content: pipeline.RateLimitNotice}}, sender.sent()[0])
 	assert.Equal(t, []string{pipeline.RateLimitNotice}, sender.lines(),
 		"no partial digest lines after a rate-limited scan")
 	assert.Equal(t, before, stateBytes(t, path), "a rate-limited scan must not touch state.json")
@@ -93,7 +93,7 @@ func TestIntegrationRateLimitedDigestNoticeAndRescanRecovers(t *testing.T) {
 	reply = dispatchRescan(t, svc, sender, ownerID)
 	assert.Equal(t, "Rescan failed: Steam is still rate-limiting the scan — see the channel notice, try /rescan later.", reply)
 	require.Len(t, sender.sent(), 2)
-	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[1].content)
+	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[1].message.Content)
 	assert.Equal(t, before, stateBytes(t, path))
 
 	// Non-owner /rescan: denial only — no scan work, no messages.
@@ -110,8 +110,8 @@ func TestIntegrationRateLimitedDigestNoticeAndRescanRecovers(t *testing.T) {
 	reply = dispatchRescan(t, svc, sender, ownerID)
 	assert.Equal(t, "Digest sent: 2 games.", reply)
 	assert.Equal(t, []string{
-		"[Game 400](https://store.steampowered.com/app/400/) — -50% — 249 ₴ / $5.99",
-		"[Game 401](https://store.steampowered.com/app/401/) — -50% — 249 ₴ / $5.99",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
+		"[Game 401](https://store.steampowered.com/app/401/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
 	}, sender.lines(), "the pending digest posts in full once Steam recovers")
 	assert.Equal(t, map[int]int{400: 50, 401: 50}, store.Snapshot().LastReportedDiscountPercent,
 		"reported state advances only after the recovered digest posts")
@@ -130,7 +130,7 @@ func TestIntegrationMidScanFailurePostsGenericNoticeAndRescanRecovers(t *testing
 	reply := dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Scan failed — see the channel notice, try /rescan later.", reply)
 	require.Len(t, sender.sent(), 1, "exactly one channel notice, no partial digest")
-	assert.Equal(t, sentMessage{channelID: testChannelID, content: pipeline.ScanFailedNotice}, sender.sent()[0])
+	assert.Equal(t, sentMessage{channelID: testChannelID, message: bot.Message{Content: pipeline.ScanFailedNotice}}, sender.sent()[0])
 	assert.Equal(t, []string{pipeline.ScanFailedNotice}, sender.lines(),
 		"game 400 scanned fine but must not appear in a partial digest")
 	assert.Equal(t, before, stateBytes(t, path), "a mid-scan failure must not touch state.json")
@@ -209,7 +209,7 @@ func TestIntegrationTransientRateLimitRetriesWithinScan(t *testing.T) {
 	assert.Equal(t, 1, result.Shown)
 	assert.False(t, result.ScanFailed)
 	assert.Equal(t, []string{
-		"[Game 400](https://store.steampowered.com/app/400/) — -50% — 249 ₴ / $5.99",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
 	}, sender.lines(), "a recovered scan posts the digest and no failure notice")
 	assert.Equal(t, map[int]int{400: 50}, store.Snapshot().LastReportedDiscountPercent)
 }
@@ -253,8 +253,8 @@ func TestScanFailureLoggingNeverLeaksResponseBodySecret(t *testing.T) {
 	assert.True(t, result.RateLimited)
 	assert.NotContains(t, err.Error(), secret)
 	require.Len(t, sender.sent(), 1)
-	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[0].content)
-	assert.NotContains(t, sender.sent()[0].content, secret)
+	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[0].message.Content)
+	assert.NotContains(t, sender.sent()[0].message.Content, secret)
 
 	logs := buf.String()
 	assert.Contains(t, logs, "rate_limited=true", "logs must show the rate-limit classification clearly")
@@ -304,7 +304,7 @@ func TestRunDigestCatalogFailurePostsNotice(t *testing.T) {
 			assert.True(t, result.ScanFailed)
 			assert.Equal(t, tt.wantLimited, result.RateLimited)
 			require.Len(t, sender.sent(), 1)
-			assert.Equal(t, tt.wantNotice, sender.sent()[0].content)
+			assert.Equal(t, tt.wantNotice, sender.sent()[0].message.Content)
 			assert.Empty(t, store.Snapshot().LastReportedDiscountPercent)
 			assert.Empty(t, store.Snapshot().Catalog, "no catalog is persisted from a failed fetch")
 		})
@@ -446,7 +446,7 @@ func TestScanRateLimitCooldownDelaysNextScanAttempt(t *testing.T) {
 	assert.Less(t, time.Since(start), 300*time.Millisecond,
 		"a terminal 429 aborts promptly; the wait becomes the cooldown")
 	require.Len(t, sender.sent(), 1)
-	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[0].content)
+	assert.Equal(t, pipeline.RateLimitNotice, sender.sent()[0].message.Content)
 
 	// Immediate retry while still limited: it must wait out the
 	// cooldown before asking Steam again.

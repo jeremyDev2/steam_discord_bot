@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -56,9 +57,29 @@ func (r discordResponder) EditEphemeralReply(interaction *discordgo.Interaction,
 	return err
 }
 
-// MessageSender posts a plain-text message to a Discord channel.
-// This is the one deliberate interface in the design (SPEC.md
-// §5.3): production code talks to the real Discord API through the
+// Embed is one transport-agnostic rich embed attached to a
+// channel message: the fields the digest presentation uses. The
+// production adapter below translates it to a
+// discordgo.MessageEmbed; tests record it verbatim.
+type Embed struct {
+	Title       string
+	Description string
+	Color       int
+	Timestamp   time.Time
+	FooterText  string
+}
+
+// Message is one channel message to post: plain content (used for
+// the short scan-failure notices) and/or rich embeds (used for
+// the digest itself). At most one of the two is set by callers.
+type Message struct {
+	Content string
+	Embeds  []Embed
+}
+
+// MessageSender posts a message to a Discord channel. This is the
+// one deliberate interface in the design (SPEC.md §5.3):
+// production code talks to the real Discord API through the
 // adapter below, while the digest pipeline and its tests depend
 // only on this tiny seam — tests substitute a fake that records
 // messages instead of calling Discord.
@@ -67,7 +88,7 @@ func (r discordResponder) EditEphemeralReply(interaction *discordgo.Interaction,
 // channel message, not an interaction reply, so it persists in the
 // channel for everyone to see.
 type MessageSender interface {
-	SendMessage(channelID, content string) error
+	SendMessage(channelID string, message Message) error
 }
 
 // discordSender is the production MessageSender, backed directly
@@ -81,14 +102,46 @@ func NewDiscordSender(session *discordgo.Session) MessageSender {
 	return &discordSender{session: session}
 }
 
-// SendMessage posts content as a plain-text message (never an
-// embed) to the given channel.
-func (s *discordSender) SendMessage(channelID, content string) error {
+// SendMessage posts message to the given channel through
+// ChannelMessageSendComplex, always with Discord's suppress-embeds
+// flag set (see buildMessageSend).
+func (s *discordSender) SendMessage(channelID string, message Message) error {
 	if s.session == nil {
 		return fmt.Errorf("bot: Discord session is required to send a message")
 	}
-	_, err := s.session.ChannelMessageSend(channelID, content)
+	_, err := s.session.ChannelMessageSendComplex(channelID, buildMessageSend(message))
 	return err
+}
+
+// buildMessageSend translates a Message to the discordgo payload.
+//
+// The Flags field is always discordgo.MessageFlagsSuppressEmbeds
+// (Discord's SUPPRESS_EMBEDS, 1<<2): without it Discord
+// auto-renders a large preview card for every Steam store link in
+// the message, burying the digest under one card per game. The
+// flag suppresses those auto-generated link previews only — the
+// embeds attached explicitly in Embeds (the digest's own rich
+// embed) still render, and the Markdown game links stay clickable.
+func buildMessageSend(message Message) *discordgo.MessageSend {
+	send := &discordgo.MessageSend{
+		Content: message.Content,
+		Flags:   discordgo.MessageFlagsSuppressEmbeds,
+	}
+	for _, e := range message.Embeds {
+		embed := &discordgo.MessageEmbed{
+			Title:       e.Title,
+			Description: e.Description,
+			Color:       e.Color,
+		}
+		if !e.Timestamp.IsZero() {
+			embed.Timestamp = e.Timestamp.Format(time.RFC3339)
+		}
+		if e.FooterText != "" {
+			embed.Footer = &discordgo.MessageEmbedFooter{Text: e.FooterText}
+		}
+		send.Embeds = append(send.Embeds, embed)
+	}
+	return send
 }
 
 // slowCommands are the commands whose handlers do network scans

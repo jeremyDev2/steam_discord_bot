@@ -76,8 +76,8 @@ func TestScheduledDigestPostsAndPersistsSlot(t *testing.T) {
 	assert.False(t, result.AlreadyRan)
 	assert.Equal(t, 2, result.Shown)
 	assert.Equal(t, []string{
-		"[Game 400](https://store.steampowered.com/app/400/) — -50% — 249 ₴ / $5.99",
-		"[Game 401](https://store.steampowered.com/app/401/) — -50% — 249 ₴ / $5.99",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
+		"[Game 401](https://store.steampowered.com/app/401/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
 	}, sender.lines())
 
 	// §4.3: the catalog is refreshed before a weekly digest even
@@ -156,7 +156,7 @@ func TestScheduledDigestNextWeekRunsAndEmptyWeekStamps(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, result.AlreadyRan, "a later slot is not blocked by the earlier stamp")
 	assert.Equal(t, []string{
-		"[Game 401](https://store.steampowered.com/app/401/) — -75% — 100 ₴ / $2.99",
+		"[Game 401](https://store.steampowered.com/app/401/) — **-75%** — **100 ₴** ~~10 ₴~~ / **$2.99** ~~$19.99~~",
 	}, sender.lines())
 	assertScheduledAt(t, store.Snapshot().LastScheduledDigestAt, slot2)
 
@@ -188,7 +188,7 @@ func TestScheduledDigestFailureDoesNotStampSlot(t *testing.T) {
 	_, err := svc.RunScheduledDigest(context.Background(), slot, sender, testChannelID)
 	require.Error(t, err)
 	require.Len(t, sender.sent(), 1, "a failed scheduled scan posts its notice, not a digest")
-	assert.Equal(t, pipeline.ScanFailedNotice, sender.sent()[0].content)
+	assert.Equal(t, pipeline.ScanFailedNotice, sender.sent()[0].message.Content)
 	assert.Equal(t, []string{pipeline.ScanFailedNotice}, sender.lines(),
 		"no partial digest on a failed scan")
 	assert.Equal(t, before, stateBytes(t, path),

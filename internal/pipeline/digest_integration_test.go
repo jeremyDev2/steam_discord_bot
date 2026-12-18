@@ -34,7 +34,7 @@ const testChannelID = "111222333444555666"
 
 type sentMessage struct {
 	channelID string
-	content   string
+	message   bot.Message
 }
 
 // fakeSender records posted channel messages. failOnCall (1-based,
@@ -47,14 +47,14 @@ type fakeSender struct {
 	failOnCall int
 }
 
-func (f *fakeSender) SendMessage(channelID, content string) error {
+func (f *fakeSender) SendMessage(channelID string, message bot.Message) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	if f.failOnCall > 0 && f.calls == f.failOnCall {
 		return fmt.Errorf("fake discord: post failed")
 	}
-	f.messages = append(f.messages, sentMessage{channelID: channelID, content: content})
+	f.messages = append(f.messages, sentMessage{channelID: channelID, message: message})
 	return nil
 }
 
@@ -78,11 +78,48 @@ func (f *fakeSender) reset() {
 	f.failOnCall = 0
 }
 
-// lines flattens every posted message into digest lines.
+// lines flattens every posted message into lines: plain-content
+// messages (the failure notices) contribute their content, digest
+// messages contribute each embed's description lines in order.
 func (f *fakeSender) lines() []string {
 	var out []string
 	for _, m := range f.sent() {
-		out = append(out, strings.Split(m.content, "\n")...)
+		if m.message.Content != "" {
+			out = append(out, strings.Split(m.message.Content, "\n")...)
+		}
+		for _, e := range m.message.Embeds {
+			out = append(out, strings.Split(e.Description, "\n")...)
+		}
+	}
+	return out
+}
+
+// assertMessagesWithinEmbedLimits checks every recorded message
+// against Discord's rich-embed limits: message content ≤ 2000
+// characters (when used), at most 10 embeds per message, each
+// embed description ≤ 4096 characters, and at most 6000 combined
+// embed characters (title + description + footer) per message.
+func assertMessagesWithinEmbedLimits(t *testing.T, msgs []sentMessage) {
+	t.Helper()
+	for _, m := range msgs {
+		assert.Equal(t, testChannelID, m.channelID, "posts go to the configured channel")
+		assert.LessOrEqual(t, len([]rune(m.message.Content)), 2000, "message content limit")
+		assert.LessOrEqual(t, len(m.message.Embeds), 10, "at most 10 embeds per message")
+		total := 0
+		for _, e := range m.message.Embeds {
+			assert.LessOrEqual(t, len([]rune(e.Description)), 4096, "embed description limit")
+			total += len([]rune(e.Title)) + len([]rune(e.Description)) + len([]rune(e.FooterText))
+		}
+		assert.LessOrEqual(t, total, 6000, "combined embed characters per message")
+	}
+}
+
+// embeds flattens every embed across every posted message, in
+// posting order.
+func (f *fakeSender) embeds() []bot.Embed {
+	var out []bot.Embed
+	for _, m := range f.sent() {
+		out = append(out, m.message.Embeds...)
 	}
 	return out
 }
@@ -234,18 +271,15 @@ func TestIntegrationDigestFirstRunCapsAt20(t *testing.T) {
 
 	msgs := sender.sent()
 	require.NotEmpty(t, msgs)
-	for _, m := range msgs {
-		assert.Equal(t, testChannelID, m.channelID, "the digest posts to the configured channel")
-		assert.LessOrEqual(t, len([]rune(m.content)), 2000, "every message respects Discord's limit")
-	}
+	assertMessagesWithinEmbedLimits(t, msgs)
 
 	lines := sender.lines()
 	require.Len(t, lines, 21, "20 entries + the +N more line, in a single digest")
 	assert.Equal(t,
-		"[Game 422](https://store.steampowered.com/app/422/) — -50% — 249 ₴ / $5.99",
-		lines[0], "most-reviewed game first, plain Markdown line, no embeds")
+		"[Game 422](https://store.steampowered.com/app/422/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
+		lines[0], "most-reviewed game first, in the digest embed")
 	assert.Equal(t,
-		"[Game 403](https://store.steampowered.com/app/403/) — -50% — 249 ₴ / $5.99",
+		"[Game 403](https://store.steampowered.com/app/403/) — **-50%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
 		lines[19])
 	assert.Equal(t, "+3 more", lines[20])
 
@@ -295,7 +329,7 @@ func TestIntegrationDigestSteadyThenDeepened(t *testing.T) {
 	reply = dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Digest sent: 1 game.", reply)
 	assert.Equal(t,
-		[]string{"[Game 401](https://store.steampowered.com/app/401/) — -75% — 100 ₴ / $2.99"},
+		[]string{"[Game 401](https://store.steampowered.com/app/401/) — **-75%** — **100 ₴** ~~10 ₴~~ / **$2.99** ~~$19.99~~"},
 		sender.lines(), "only the deepened game is reported")
 
 	snap := store.Snapshot()
@@ -335,8 +369,8 @@ func TestIntegrationDigestNormalCapThenRemainder(t *testing.T) {
 	reply = dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Digest sent: 2 games.", reply)
 	assert.Equal(t, []string{
-		"[Game 401](https://store.steampowered.com/app/401/) — -25% — 249 ₴ / $5.99",
-		"[Game 400](https://store.steampowered.com/app/400/) — -25% — 249 ₴ / $5.99",
+		"[Game 401](https://store.steampowered.com/app/401/) — **-25%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-25%** — **249 ₴** ~~10 ₴~~ / **$5.99** ~~$19.99~~",
 	}, sender.lines())
 	require.Len(t, store.Snapshot().LastReportedDiscountPercent, 17)
 
@@ -430,7 +464,7 @@ func TestIntegrationDigestEndedSaleForgottenThenRereported(t *testing.T) {
 	reply = dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Digest sent: 1 game.", reply)
 	assert.Equal(t,
-		[]string{"[Game 400](https://store.steampowered.com/app/400/) — -50% — 498 ₴ / $9.99"},
+		[]string{"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **498 ₴** ~~10 ₴~~ / **$9.99** ~~$19.99~~"},
 		sender.lines())
 	assert.Equal(t, 50, store.Snapshot().LastReportedDiscountPercent[400])
 }
@@ -471,14 +505,17 @@ func TestIntegrationDigestPostFailureDoesNotAdvanceState(t *testing.T) {
 	assert.Equal(t, map[int]int{400: 50, 401: 50}, store.Snapshot().LastReportedDiscountPercent)
 }
 
-// A failure on a later chunk also leaves state untouched (the
-// first chunk already reached the channel — an accepted v1
-// limitation — but nothing is marked as reported).
+// A failure on a later message also leaves state untouched (the
+// first message already reached the channel — an accepted v1
+// limitation — but nothing is marked as reported). The names are
+// long enough that 15 lines spill past one embed description and
+// past the 6000-character per-message total, forcing two messages
+// under the embed limits.
 func TestIntegrationDigestMidChunkPostFailureDoesNotAdvanceState(t *testing.T) {
 	specs := make([]digestGameSpec, 0, 15)
 	for i := 0; i < 15; i++ {
 		s := discountedSpec(400+i, 20_000+i*1000, 25)
-		s.name = fmt.Sprintf("Game %d %s", 400+i, strings.Repeat("LongName", 20))
+		s.name = fmt.Sprintf("Game %d %s", 400+i, strings.Repeat("LongName", 60))
 		specs = append(specs, s)
 	}
 	seed := &state.State{
@@ -495,7 +532,7 @@ func TestIntegrationDigestMidChunkPostFailureDoesNotAdvanceState(t *testing.T) {
 	sender := &fakeSender{failOnCall: 2}
 	reply := dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Digest failed. Please try again later.", reply)
-	require.Len(t, sender.sent(), 1, "the first chunk posted before the failure")
+	require.Len(t, sender.sent(), 1, "the first message posted before the failure")
 	assert.Equal(t, before, stateBytes(t, path),
 		"but no reported state advanced for any entry")
 	assert.Empty(t, store.Snapshot().LastReportedDiscountPercent)
@@ -525,7 +562,7 @@ func TestIntegrationDigestScanFailurePostsOnlyNoticeAndAdvancesNothing(t *testin
 	reply := dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Scan failed — see the channel notice, try /rescan later.", reply)
 	require.Len(t, sender.sent(), 1, "a failed scan posts exactly one channel notice and no digest")
-	assert.Equal(t, sentMessage{channelID: testChannelID, content: pipeline.ScanFailedNotice}, sender.sent()[0])
+	assert.Equal(t, sentMessage{channelID: testChannelID, message: bot.Message{Content: pipeline.ScanFailedNotice}}, sender.sent()[0])
 	assert.Equal(t, []string{pipeline.ScanFailedNotice}, sender.lines(),
 		"no partial digest may be posted after a failed scan")
 	assert.Equal(t, before, stateBytes(t, path))
@@ -538,8 +575,8 @@ func TestIntegrationDigestScanFailurePostsOnlyNoticeAndAdvancesNothing(t *testin
 }
 
 // Long digests (full:true with many long-named games) are split
-// into multiple channel messages, each within the limit, no line
-// split across messages.
+// into multiple channel messages, each within Discord's embed
+// limits, no line split across embeds or messages.
 func TestIntegrationDigestLongDigestChunksAcrossMessages(t *testing.T) {
 	specs := make([]digestGameSpec, 0, 40)
 	for i := 0; i < 40; i++ {
@@ -562,11 +599,8 @@ func TestIntegrationDigestLongDigestChunksAcrossMessages(t *testing.T) {
 	assert.Equal(t, "Digest sent: 40 games.", reply)
 
 	msgs := sender.sent()
-	require.Greater(t, len(msgs), 1, "40 long lines cannot fit one 2000-character message")
-	for _, m := range msgs {
-		assert.Equal(t, testChannelID, m.channelID)
-		assert.LessOrEqual(t, len([]rune(m.content)), 2000)
-	}
+	require.Greater(t, len(msgs), 1, "40 long lines cannot fit one embed/message under Discord's limits")
+	assertMessagesWithinEmbedLimits(t, msgs)
 	lines := sender.lines()
 	require.Len(t, lines, 40, "every entry survives chunking exactly once")
 	// No duplicates, none lost: names carry their app ID.

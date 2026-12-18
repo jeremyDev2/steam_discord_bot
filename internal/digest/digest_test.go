@@ -180,7 +180,7 @@ func TestFormatLineExact(t *testing.T) {
 		USFinalFormatted: "$5.99",
 	}
 	assert.Equal(t,
-		"[Dota 2](https://store.steampowered.com/app/570/) — -75% — 249 ₴ / $5.99",
+		"[Dota 2](https://store.steampowered.com/app/570/) — **-75%** — **249 ₴** / **$5.99**",
 		digest.FormatLine(e))
 }
 
@@ -192,7 +192,7 @@ func TestFormatLineTrimsPricesAndSanitizesName(t *testing.T) {
 
 	line := digest.FormatLine(e)
 	assert.Equal(t,
-		"[Half-Life (Game) Alex](https://store.steampowered.com/app/400/) — -50% — 10 ₴ / $0.50",
+		"[Half-Life (Game) Alex](https://store.steampowered.com/app/400/) — **-50%** — **10 ₴** / **$0.50**",
 		line)
 	assert.NotContains(t, line, "\n", "one game per line, always")
 }
@@ -208,14 +208,14 @@ func TestFormatLineSingleRegionFallback(t *testing.T) {
 		USFinalFormatted: "$3.49",
 	}
 	assert.Equal(t,
-		"[Max Payne](https://store.steampowered.com/app/12140/) — -65% — $3.49",
+		"[Max Payne](https://store.steampowered.com/app/12140/) — **-65%** — **$3.49**",
 		digest.FormatLine(usOnly))
 
 	uaOnly := usOnly
 	uaOnly.UAFinalFormatted = "100 ₴"
 	uaOnly.USFinalFormatted = ""
 	assert.Equal(t,
-		"[Max Payne](https://store.steampowered.com/app/12140/) — -65% — 100 ₴",
+		"[Max Payne](https://store.steampowered.com/app/12140/) — **-65%** — **100 ₴**",
 		digest.FormatLine(uaOnly))
 }
 

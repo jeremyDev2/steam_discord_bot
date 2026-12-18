@@ -455,6 +455,17 @@ func priceString(p *steam.PriceOverview) string {
 	return p.FinalFormatted
 }
 
+// initialString renders a possibly-missing regional original
+// (pre-discount) price for a digest entry: "" when Steam returned
+// no price overview for that region, so the digest line shows
+// just the bold final price there.
+func initialString(p *steam.PriceOverview) string {
+	if p == nil {
+		return ""
+	}
+	return p.InitialFormatted
+}
+
 // RefreshCatalogHandler adapts RefreshCatalog to bot.Handler, so
 // main can slot it in with b.Register("refresh-catalog", ...)
 // exactly where the ticket-01 stub sits. Owner enforcement happens

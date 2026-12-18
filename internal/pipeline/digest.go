@@ -279,12 +279,14 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 			}, wrapped
 		}
 		entries = append(entries, digest.Entry{
-			AppID:            g.Game.AppID,
-			Name:             g.Game.Name,
-			TotalReviews:     g.Game.TotalReviews,
-			DiscountPercent:  g.DiscountPercent,
-			UAFinalFormatted: priceString(g.UAPrice),
-			USFinalFormatted: priceString(g.USPrice),
+			AppID:              g.Game.AppID,
+			Name:               g.Game.Name,
+			TotalReviews:       g.Game.TotalReviews,
+			DiscountPercent:    g.DiscountPercent,
+			UAFinalFormatted:   priceString(g.UAPrice),
+			USFinalFormatted:   priceString(g.USPrice),
+			UAInitialFormatted: initialString(g.UAPrice),
+			USInitialFormatted: initialString(g.USPrice),
 		})
 	}
 
@@ -301,15 +303,23 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 	}
 
 	if len(plan.Shown) > 0 {
-		chunks := digest.ChunkLines(plan.Lines, digest.DiscordMessageLimit)
-		for i, chunk := range chunks {
+		// The digest posts as rich embeds (one compact embed in
+		// the normal case; more only when Discord's embed limits
+		// require splitting — see digest.BuildEmbeds/ChunkEmbeds).
+		// The sender adapter sets SUPPRESS_EMBEDS on every
+		// message, so the Steam links inside the embeds never
+		// spawn auto-generated preview cards. The embed timestamp
+		// is the moment this scan is being posted.
+		embeds := digest.BuildEmbeds(plan, time.Now())
+		messages := digest.ChunkEmbeds(embeds)
+		for i, group := range messages {
 			if err := ctx.Err(); err != nil {
 				return result, fmt.Errorf("digest: %w", err)
 			}
-			if err := opts.sender.SendMessage(opts.channelID, chunk); err != nil {
+			if err := opts.sender.SendMessage(opts.channelID, bot.Message{Embeds: botEmbeds(group)}); err != nil {
 				s.logger.Error("digest post failed; reported state not advanced",
-					"chunk", i+1, "chunks", len(chunks), "error", err)
-				return result, fmt.Errorf("digest: post message %d of %d to channel %s: %w", i+1, len(chunks), opts.channelID, err)
+					"message", i+1, "messages", len(messages), "error", err)
+				return result, fmt.Errorf("digest: post message %d of %d to channel %s: %w", i+1, len(messages), opts.channelID, err)
 			}
 			result.MessagesSent++
 		}
@@ -509,6 +519,22 @@ func (s *Service) digestCommandReply(command string, result DigestResult, err er
 		return "No new discounts."
 	}
 	return fmt.Sprintf("Digest sent: %s.", gamesWord(result.Shown))
+}
+
+// botEmbeds translates the digest package's transport-neutral
+// embeds to the bot package's Message embeds for the sender seam.
+func botEmbeds(embeds []digest.Embed) []bot.Embed {
+	out := make([]bot.Embed, 0, len(embeds))
+	for _, e := range embeds {
+		out = append(out, bot.Embed{
+			Title:       e.Title,
+			Description: e.Description,
+			Color:       e.Color,
+			Timestamp:   e.Timestamp,
+			FooterText:  e.Footer,
+		})
+	}
+	return out
 }
 
 // gamesWord renders a count the way the reply sentences need it —
