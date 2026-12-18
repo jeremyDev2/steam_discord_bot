@@ -33,7 +33,7 @@ const HelpMessage = `Steam Sales Bot — commands (owner only):
 - /refresh-catalog — refresh the catalog of popular Steam games (at least 10,000 total reviews) from SteamSpy and save it.
 - /help — show this help.
 
-Weekly digest: every Monday at 09:00 Europe/Kyiv the bot automatically posts a digest to the configured channel. A normal digest shows at most the top 15 new discounts (the very first digest shows at most 20; /digest with full: true has no cap), most-reviewed games first. A sale is reported only when it is new or its discount has deepened since the last digest — a sale already reported at the same discount is never repeated. If nothing qualifies, the scheduled digest sends nothing.`
+Weekly digest: every Monday at 09:00 Europe/Kyiv the bot automatically posts a digest to the configured channel. A normal digest shows at most the top 15 new discounts (the very first digest shows at most 20; /digest with full: true has no cap), most-reviewed games first. A sale is reported only when it is new or its discount has deepened since the last digest — a sale already reported at the same discount is never repeated. If nothing qualifies, the scheduled digest sends nothing. Each scan checks only the first games in the catalog (SCAN_LIMIT, 100 by default — the top games in SteamSpy's catalog order), so scans stay fast.`
 
 // Request is the transport-agnostic view of one slash command
 // invocation. Discord-specific details stay in discord.go; handlers

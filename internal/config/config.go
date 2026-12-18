@@ -19,6 +19,11 @@ import (
 const (
 	DefaultDataDir  = "./data"
 	DefaultTimezone = "Europe/Kyiv"
+	// DefaultScanLimit is the default SCAN_LIMIT: each refresh,
+	// digest, rescan and weekly run scans at most this many games —
+	// the first ones in SteamSpy catalog order (owners descending,
+	// so the top games), instead of the whole ~2,000-game catalog.
+	DefaultScanLimit = 100
 )
 
 // Config is the validated bot configuration.
@@ -36,6 +41,10 @@ type Config struct {
 	// Location is Timezone loaded via time.LoadLocation. The weekly
 	// scheduler computes Monday 09:00 in this location.
 	Location *time.Location
+	// ScanLimit caps how many catalog games one scan processes: the
+	// first ScanLimit games in SteamSpy catalog order. Validated > 0;
+	// see DefaultScanLimit.
+	ScanLimit int
 }
 
 // Load reads the configuration from the real process environment.
@@ -87,6 +96,22 @@ func Parse(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("TIMEZONE %q is not a valid IANA timezone name: %w", cfg.Timezone, err)
 	}
 	cfg.Location = loc
+
+	// SCAN_LIMIT is optional and defaults to DefaultScanLimit. When
+	// set it must be a positive integer: zero or negative would mean
+	// "scan nothing" (or an unbounded scan), neither of which is a
+	// sane operator choice to accept silently — to scan the whole
+	// catalog, set a limit larger than it instead.
+	scanLimit := strings.TrimSpace(getenv("SCAN_LIMIT"))
+	if scanLimit == "" {
+		cfg.ScanLimit = DefaultScanLimit
+	} else {
+		n, err := strconv.Atoi(scanLimit)
+		if err != nil || n <= 0 {
+			return Config{}, fmt.Errorf("SCAN_LIMIT must be a positive number of games (e.g. %d)", DefaultScanLimit)
+		}
+		cfg.ScanLimit = n
+	}
 
 	return cfg, nil
 }

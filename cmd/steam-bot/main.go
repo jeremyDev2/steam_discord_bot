@@ -104,9 +104,17 @@ func run(logger *slog.Logger) error {
 	// redeploys.
 	steamSpy.CachePath = filepath.Join(cfg.DataDir, catalog.CacheFileName)
 	steamSpy.CacheTTL = catalog.DefaultCacheTTL
+	// SCAN_LIMIT (default 100): the catalog client fetches only
+	// enough SteamSpy pages to cover it (page 0 alone at the
+	// default, so the first refresh never waits out the 60 s
+	// per-page pacing), and the pipeline re-applies the same cap
+	// to whatever catalog a run scans — fresh, cached or persisted
+	// — logging "selected N of M catalog games" each time.
+	steamSpy.Limit = cfg.ScanLimit
 	steamClient := steam.NewClient("")
 	steamClient.HTTP.Logger = logger
 	scanService := pipeline.New(steamSpy, steamClient, store, logger)
+	scanService.ScanLimit = cfg.ScanLimit
 	// One sender adapter shared by /digest, /rescan, failure
 	// notices and the scheduler: all post through the exact same
 	// path.
@@ -146,7 +154,8 @@ func run(logger *slog.Logger) error {
 		"channel_id", cfg.ChannelID,
 		"owner_user_id", cfg.OwnerUserID,
 		"data_dir", cfg.DataDir,
-		"timezone", cfg.Timezone)
+		"timezone", cfg.Timezone,
+		"scan_limit", cfg.ScanLimit)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

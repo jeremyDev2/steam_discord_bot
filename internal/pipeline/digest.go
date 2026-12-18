@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -233,6 +232,13 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 		}
 	}
 
+	// The scan limit applies to every flavour of digest run —
+	// manual /digest, /rescan and the weekly scheduled digest all
+	// share this core — and to every catalog source above (fresh
+	// fetch, cache/persisted fallback, reused persisted catalog):
+	// at most the first SCAN_LIMIT games are ever priced.
+	games = s.applyScanLimit(games)
+
 	outcome, err := s.ScanPricesDetailed(ctx, games)
 	if err != nil {
 		// All-or-nothing for systemic failures (SPEC.md §4.4/§4.10):
@@ -361,7 +367,11 @@ func nextStateAfterDigest(prev state.State, scanned []ScannedGame, skipped []Ski
 	for _, sk := range skipped {
 		next.Catalog = append(next.Catalog, sk.Game)
 	}
-	sortCatalog(next.Catalog)
+	// Deliberately not re-sorted by app ID: the persisted catalog
+	// stays in catalog order (scanned games in scan order, skipped
+	// apps after them), so a later scan reusing this catalog
+	// applies the scan limit to the same top games a fresh fetch
+	// would select (see applyScanLimit in pipeline.go).
 	next.LastReportedDiscountPercent = nextReportedRecords(prev.LastReportedDiscountPercent, scanned, skipped, shown)
 	if len(shown) > 0 {
 		next.HasCompletedFirstDigest = true
@@ -404,13 +414,6 @@ func nextReportedRecords(prev map[int]int, scanned []ScannedGame, skipped []Skip
 		}
 	}
 	return next
-}
-
-// sortCatalog orders catalog entries by app ID ascending, the
-// persisted order everywhere else in the bot (see
-// catalog.FilterPopular).
-func sortCatalog(games []catalog.Game) {
-	sort.Slice(games, func(i, j int) bool { return games[i].AppID < games[j].AppID })
 }
 
 // DigestHandler adapts RunDigest to bot.Handler for /digest, so

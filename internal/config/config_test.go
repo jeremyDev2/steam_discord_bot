@@ -34,6 +34,8 @@ func TestParseValidMinimalAppliesDefaults(t *testing.T) {
 	// Optional variables fall back to the documented defaults.
 	assert.Equal(t, "./data", cfg.DataDir)
 	assert.Equal(t, "Europe/Kyiv", cfg.Timezone)
+	assert.Equal(t, 100, cfg.ScanLimit, "SCAN_LIMIT defaults to the first 100 catalog games")
+	assert.Equal(t, config.DefaultScanLimit, cfg.ScanLimit)
 	require.NotNil(t, cfg.Location)
 	assert.Equal(t, "Europe/Kyiv", cfg.Location.String())
 }
@@ -42,6 +44,7 @@ func TestParseValidExplicitOptionalValues(t *testing.T) {
 	env := validEnv()
 	env["DATA_DIR"] = "/var/lib/steam-bot"
 	env["TIMEZONE"] = "UTC"
+	env["SCAN_LIMIT"] = "250"
 
 	cfg, err := config.Parse(getenvFrom(env))
 	require.NoError(t, err)
@@ -50,6 +53,29 @@ func TestParseValidExplicitOptionalValues(t *testing.T) {
 	assert.Equal(t, "UTC", cfg.Timezone)
 	require.NotNil(t, cfg.Location)
 	assert.Equal(t, "UTC", cfg.Location.String())
+	assert.Equal(t, 250, cfg.ScanLimit)
+}
+
+func TestParseScanLimitValidation(t *testing.T) {
+	for _, value := range []string{"0", "-1", "-100", "abc", "10.5", "100 games", "1e3"} {
+		t.Run(value, func(t *testing.T) {
+			env := validEnv()
+			env["SCAN_LIMIT"] = value
+
+			_, err := config.Parse(getenvFrom(env))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "SCAN_LIMIT",
+				"the error must name the offending variable")
+		})
+	}
+
+	// Whitespace around a valid value is trimmed, like every other
+	// variable Parse reads.
+	env := validEnv()
+	env["SCAN_LIMIT"] = " 7 "
+	cfg, err := config.Parse(getenvFrom(env))
+	require.NoError(t, err)
+	assert.Equal(t, 7, cfg.ScanLimit)
 }
 
 func TestParseMissingRequiredVariableFails(t *testing.T) {
