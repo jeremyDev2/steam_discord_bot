@@ -53,6 +53,7 @@ func TestHelpMessageListsCommandsAndWeeklyDigest(t *testing.T) {
 		"Monday",
 		"09:00",
 		"Europe/Kyiv",
+		"SCAN_LIMIT",
 	} {
 		assert.Contains(t, bot.HelpMessage, want)
 	}

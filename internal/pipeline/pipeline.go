@@ -104,7 +104,7 @@ func (g ScannedGame) IsDiscounted() bool { return g.DiscountPercent > 0 }
 // RefreshResult summarises one successful catalog refresh.
 type RefreshResult struct {
 	// Qualified is every popular paid base game found, in catalog
-	// (app ID) order.
+	// order (the selection order the scan limit applies in).
 	Qualified []ScannedGame
 	// QualifiedCount is len(Qualified): the number reported to the
 	// owner by /refresh-catalog.
@@ -129,7 +129,47 @@ type Service struct {
 	store   *state.Store
 	logger  *slog.Logger
 
+	// ScanLimit caps how many catalog games one refresh/digest/
+	// rescan/weekly run prices: the first ScanLimit games of the
+	// catalog list it is about to scan, whatever that list's source
+	// (fresh SteamSpy fetch, the client's cache, or the catalog
+	// persisted in state.json). Zero (or negative) means
+	// catalog.DefaultLimit; main sets it from SCAN_LIMIT. The
+	// selection is logged on every run ("selected N of M catalog
+	// games") so the number being scanned is never a mystery.
+	ScanLimit int
+
 	scanMu sync.Mutex
+}
+
+// effectiveScanLimit is the scan limit in force for this service.
+func (s *Service) effectiveScanLimit() int {
+	if s.ScanLimit > 0 {
+		return s.ScanLimit
+	}
+	return catalog.DefaultLimit
+}
+
+// applyScanLimit selects the games one scan run will price — the
+// first effectiveScanLimit entries of games, in list order — and
+// logs the selection. For a fresh fetch the list is in SteamSpy
+// catalog order (owners descending), so this is the top games;
+// for a reused persisted catalog it is the order that catalog was
+// persisted in, which the refresh path now keeps as catalog order
+// (see nextStateAfterDigest), so the same top games are selected
+// either way. Applying it here, at the entry points, is what makes
+// the limit hold even when the catalog came from disk: an old,
+// pre-limit persisted catalog of ~2,000 games is truncated to the
+// limit before a single price is fetched.
+func (s *Service) applyScanLimit(games []catalog.Game) []catalog.Game {
+	limit := s.effectiveScanLimit()
+	selected := games
+	if len(selected) > limit {
+		selected = selected[:limit]
+	}
+	s.logger.Info(fmt.Sprintf("selected %d of %d catalog games (SCAN_LIMIT=%d)",
+		len(selected), len(games), limit))
+	return selected
 }
 
 // New wires a Service from its three dependencies. logger may be
@@ -182,6 +222,7 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 			return RefreshResult{}, fmt.Errorf("refresh catalog: fetch SteamSpy catalog: %w", err)
 		}
 	}
+	popular = s.applyScanLimit(popular)
 	outcome, err := s.ScanPricesDetailed(ctx, popular)
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("refresh catalog: %w", err)
@@ -200,7 +241,11 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 	for _, sk := range skipped {
 		next.Catalog = append(next.Catalog, sk.Game)
 	}
-	sortCatalog(next.Catalog)
+	// Deliberately not re-sorted by app ID: the persisted catalog
+	// stays in catalog order (scanned games in scan order, skipped
+	// apps after them), so a later scan reusing this catalog
+	// applies the scan limit to the same top games a fresh fetch
+	// would select (see applyScanLimit).
 
 	next.LastReportedDiscountPercent = map[int]int{}
 	for _, g := range scanned {

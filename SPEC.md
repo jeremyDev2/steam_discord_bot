@@ -68,9 +68,11 @@ lists — no embeds.
 ```text
                     ┌─────────────────────────────────────────────┐
   weekly (Mon 09:00 │  1. Refresh catalog from SteamSpy API       │
-  Europe/Kyiv) ─────┤     (all pages, until an empty page)        │
-  or /digest,       │  2. Filter: positive + negative reviews     │
-  /rescan           │     >= 10,000  →  popular catalog (persist) │
+  Europe/Kyiv) ─────┤     (enough pages to cover SCAN_LIMIT;      │
+  or /digest,       │      the whole catalog only when the        │
+  /rescan           │      limit exceeds it)                      │
+                    │  2. Filter: positive + negative reviews     │
+                    │     >= 10,000  →  popular catalog (persist) │
                     │  3. For each catalog game, fetch Steam      │
                     │     appdetails (cc=ua; cc=us if discounted) │
                     │     keep paid base games with discount > 0   │
@@ -93,8 +95,9 @@ ID from configuration) may run any command.
 
 - **Catalog source — SteamSpy API.** One bulk, clean data source for review
   counts (`positive` + `negative` per app). Paginate
-  `https://steamspy.com/api.php?request=all&page=N` (N = 0, 1, 2, …) until an
-  empty page is returned. A game is *popular* when total reviews ≥ 10,000.
+  `https://steamspy.com/api.php?request=all&page=N` (N = 0, 1, 2, …),
+  stopping once `SCAN_LIMIT` games are covered (see §4.3; page 0 alone at
+  the default). A game is *popular* when total reviews ≥ 10,000.
 - **Prices/discounts — official Steam store API only**
   (`appdetails?appids=<id>&cc=ua` and `cc=us`, English). No scraping anywhere;
   if the official API covers the data, scraping is never used.
@@ -310,7 +313,15 @@ which case the deviation and its reason belong in the commit/PR description.
   (retries included). Page numbering was verified live: `page=0` is the
   first page (1,000 entries; later pages may be short), with no overlap
   between pages, so pagination still runs 0, 1, 2, … (entries are
-  deduplicated by app ID regardless). *Deviation (past-the-end fix):*
+  deduplicated by app ID regardless). *Deviation (scan limit):* a scan
+  prices only the first `SCAN_LIMIT` games in SteamSpy catalog order
+  (owners descending — the top games; default 100, validated > 0). The
+  fetch stops once the limit is covered — for a limit ≤ 1,000 that is
+  page 0 alone, so the first refresh no longer waits 60 s per page — and
+  the same cap is applied to a reused persisted/cached catalog before
+  pricing, logging `selected N of M catalog games`. The catalog is now
+  persisted in catalog order (not app-ID order) so later limited scans
+  select the same top games. *Deviation (past-the-end fix):*
   the live catalog does not always end with an empty page — after
   short final pages (1,000 / 942 / 10 entries) the past-the-end page
   answers HTTP 500 or the overloaded plain text instead of `{}`. So
@@ -451,10 +462,12 @@ Configuration is environment-only:
 | `OWNER_USER_ID` | yes | — | The only Discord user allowed to run commands. |
 | `DATA_DIR` | no | `./data` | Directory for `state.json`. In Docker: `/data`. |
 | `TIMEZONE` | no | `Europe/Kyiv` | Scheduler timezone (IANA name). |
+| `SCAN_LIMIT` | no | `100` | Catalog games priced per scan: the first `SCAN_LIMIT` in SteamSpy catalog order (owners descending). Positive integer; larger values fetch more 60 s-paced pages. |
 
 Startup validation: all required variables non-empty; `CHANNEL_ID` and
 `OWNER_USER_ID` must be numeric Discord snowflakes; `TIMEZONE` must load via
-`time.LoadLocation`. Any failure → log the variable name (never the token
+`time.LoadLocation`; `SCAN_LIMIT`, when set, must be a positive integer.
+Any failure → log the variable name (never the token
 value) and exit non-zero before connecting to Discord.
 
 `.env` holds local secrets and is **gitignored**; `.env.example` is committed

@@ -70,12 +70,19 @@ func (c *Client) logWarn(msg string, args ...any) {
 	}
 }
 
+func (c *Client) logInfo(msg string, args ...any) {
+	if c.HTTP != nil && c.HTTP.Logger != nil {
+		c.HTTP.Logger.Info(msg, args...)
+	}
+}
+
 // loadCache reads the cache file. A missing, unreadable, or corrupt
 // file is a cache *miss*, not an error: the caller then fetches
 // fresh data, and a failed fetch reports its own clear error rather
 // than a stale-file error masking it. A hit returns the filtered
-// popular games (FilterPopular re-validates the file on the way in)
-// and the fetch timestamp.
+// popular games (re-validated on the way in, in the order they were
+// cached in — catalog order, which the scan limit selects on; see
+// FilterPopularLimited) and the fetch timestamp.
 func (c *Client) loadCache() (games []Game, fetchedAt time.Time, ok bool) {
 	data, err := os.ReadFile(c.CachePath)
 	if err != nil {
@@ -92,7 +99,7 @@ func (c *Client) loadCache() (games []Game, fetchedAt time.Time, ok bool) {
 	if f.FetchedAt.IsZero() {
 		return nil, time.Time{}, false
 	}
-	return FilterPopular(f.Games), f.FetchedAt, true
+	return filterPopular(f.Games, 0), f.FetchedAt, true
 }
 
 // cacheFresh reports whether a cache stamped at fetchedAt may be

@@ -15,6 +15,10 @@ services:
     container_name: steam-bot
     env_file:
       - .env
+    # Everything else in .env passes through untouched via env_file
+    # above — including SCAN_LIMIT (catalog scan size, default 100).
+    # Only DATA_DIR is forced here, because state must land in the
+    # named volume below.
     environment:
       # Force state into the named volume below. This overrides any
       # DATA_DIR in .env (the example uses ./data, which inside the
