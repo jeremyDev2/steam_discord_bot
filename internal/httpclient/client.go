@@ -61,6 +61,19 @@ var ErrRateLimited = errors.New("rate limited (HTTP 429)")
 // IsRateLimited reports whether err is (or wraps) ErrRateLimited.
 func IsRateLimited(err error) bool { return errors.Is(err, ErrRateLimited) }
 
+// ErrInvalidResponse marks a 200 response whose body was not valid
+// JSON for the caller's target (for example SteamSpy answering 200
+// with the plain text "Connection failed: Too many connections"
+// while overloaded). Whether such failures are retried is the
+// client's RetryDecodeErrors choice; the response body itself is
+// never included in the error, so nothing from it can leak into
+// logs or notices.
+var ErrInvalidResponse = errors.New("invalid (non-JSON) response body")
+
+// IsInvalidResponse reports whether err is (or wraps)
+// ErrInvalidResponse.
+func IsInvalidResponse(err error) bool { return errors.Is(err, ErrInvalidResponse) }
+
 // Client performs throttled, retrying GET requests against one base
 // URL and decodes JSON responses.
 //
@@ -88,6 +101,14 @@ type Client struct {
 	MaxBackoff time.Duration
 	// Logger, when set, records each retry. Nil disables logging.
 	Logger *slog.Logger
+	// RetryDecodeErrors, when true, treats a 200 response that
+	// fails to decode as JSON as transient and retries it with the
+	// usual backoff (the MinInterval throttle still spaces every
+	// attempt). SteamSpy-when-overloaded needs this: it answers
+	// HTTP 200 with plain text instead of JSON. The default
+	// (false) keeps the stricter fail-fast decode behaviour the
+	// Steam appdetails client relies on.
+	RetryDecodeErrors bool
 
 	// throttleMu guards lastRequest so concurrent callers cannot
 	// bunch their requests together.
@@ -113,8 +134,11 @@ func New(baseURL string) *Client {
 // out. path should start with "/" (e.g. "/api/appdetails").
 //
 // Transient means: network errors, HTTP 429, and HTTP 5xx. Other
-// statuses (e.g. 404) and JSON decode errors fail immediately —
-// retrying them would only waste the server's patience.
+// statuses (e.g. 404) fail immediately. JSON decode errors also fail
+// immediately unless RetryDecodeErrors is set (SteamSpy's overloaded
+// plain-text 200 responses), in which case they retry like other
+// transient failures — always spaced by MinInterval/backoff, never
+// faster than the client's polite rate allows.
 func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out any) error {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("httpclient: base URL is required")
@@ -150,7 +174,19 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out
 			if resp.StatusCode == http.StatusOK {
 				decodeErr := decodeAndClose(resp, out)
 				if decodeErr != nil {
-					return fmt.Errorf("GET %s: decode JSON response: %w", path, decodeErr)
+					lastErr = fmt.Errorf("GET %s: decode JSON response: %w: %w", path, ErrInvalidResponse, decodeErr)
+					if !c.RetryDecodeErrors || attempt == attempts-1 {
+						if attempt == attempts-1 && c.RetryDecodeErrors {
+							return fmt.Errorf("GET %s: failed after %d attempt(s): %w", path, attempts, lastErr)
+						}
+						return lastErr
+					}
+					delay := c.backoff(attempt)
+					c.logRetry(path, attempt+1, lastErr, delay)
+					if err := sleepContext(ctx, delay); err != nil {
+						return fmt.Errorf("GET %s: %w", path, err)
+					}
+					continue
 				}
 				return nil
 			}

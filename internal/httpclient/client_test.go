@@ -184,6 +184,47 @@ func TestGetJSONMalformedJSONFailsWithoutRetry(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load())
 }
 
+// With RetryDecodeErrors (the SteamSpy client's setting), a 200
+// serving plain text — SteamSpy's overloaded "Connection failed:
+// Too many connections" — is transient: retried within the retry
+// budget, then a clear ErrInvalidResponse error, never leaking the
+// body text beyond the JSON decoder's own message.
+func TestGetJSONRetriesNonJSONWhenEnabled(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			fmt.Fprint(w, `Connection failed: Too many connections`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer server.Close()
+
+	c := fastClient(server.URL)
+	c.RetryDecodeErrors = true
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	require.NoError(t, c.GetJSON(context.Background(), "/api.php", nil, &out))
+	assert.True(t, out.OK)
+	assert.Equal(t, int32(3), calls.Load(), "two non-JSON responses then one success")
+
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body>Connection failed: Too many connections</body></html>`)
+	}))
+	defer down.Close()
+	c = fastClient(down.URL)
+	c.RetryDecodeErrors = true
+	c.MaxRetries = 1
+	err := c.GetJSON(context.Background(), "/api.php", nil, &struct{}{})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, httpclient.ErrInvalidResponse)
+	assert.True(t, httpclient.IsInvalidResponse(err))
+	assert.Contains(t, err.Error(), "failed after 2 attempt(s)")
+	assert.NotContains(t, err.Error(), "<html>", "response body must not leak into the error")
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
 	tests := []struct {

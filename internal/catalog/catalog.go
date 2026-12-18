@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 )
@@ -53,22 +54,46 @@ type Client struct {
 	// HTTP performs the (throttled, retrying) requests. Tests build
 	// clients whose HTTP points at a fake server.
 	HTTP *httpclient.Client
+
+	// CachePath, when set, enables the on-disk popular-catalog
+	// cache (see cache.go): FetchPopularCatalog serves a cache
+	// younger than CacheTTL without any HTTP, refetches at most
+	// once per TTL, and falls back to a stale cache when a refetch
+	// fails. main sets it to <DATA_DIR>/steamspy-catalog-cache.json.
+	CachePath string
+	// CacheTTL is the cache freshness window; zero means
+	// DefaultCacheTTL (24h, SteamSpy's own refresh cadence).
+	CacheTTL time.Duration
+	// Now supplies the current time for cache freshness checks.
+	// Nil means time.Now. Tests pin it to control the 24h rule.
+	Now func() time.Time
 }
 
 // NewClient creates a SteamSpy client for baseURL. An empty baseURL
 // selects DefaultBaseURL. Pass an httptest server URL in tests to
-// run fully offline.
+// run fully offline. The production client follows SteamSpy's
+// documented `request=all` poll rate (one request per 60 seconds,
+// RequestAllMinInterval) and retries non-JSON 200 responses (its
+// overloaded plain-text answers) within that rate.
 func NewClient(baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
-	return &Client{HTTP: httpclient.New(baseURL)}
+	h := httpclient.New(baseURL)
+	h.MinInterval = RequestAllMinInterval
+	h.RetryDecodeErrors = true
+	return &Client{HTTP: h}
 }
 
 // NewClientWithHTTP wraps an existing httpclient (for example one
 // with a custom logger or delays). baseURL handling is that
-// client's job.
+// client's job. Non-JSON retry is enabled on it, because that is
+// a property of SteamSpy's responses, not of the transport; the
+// caller's MinInterval/backoff still governs how fast retries go.
 func NewClientWithHTTP(h *httpclient.Client) *Client {
+	if h != nil {
+		h.RetryDecodeErrors = true
+	}
 	return &Client{HTTP: h}
 }
 
@@ -120,8 +145,16 @@ func (c *Client) FetchPage(ctx context.Context, page int) ([]Game, error) {
 // FetchAll walks every SteamSpy page (0, 1, 2, …) until an empty
 // page and returns the combined, unfiltered list. Use
 // FetchPopularCatalog (or FilterPopular) for the >=10,000 filter.
+//
+// Page numbering was verified against the live API: page=0 returns
+// the first page (1000 entries at most; later pages may be short —
+// the real page=1 returned 942), page=1 the next, and so on until
+// an empty page. Entries are deduplicated by app ID (first wins)
+// as cheap insurance: even if a page ever repeated its neighbour,
+// no game could appear twice in the catalog or the price scan.
 func (c *Client) FetchAll(ctx context.Context) ([]Game, error) {
 	var all []Game
+	seen := map[int]bool{}
 	for page := 0; page < MaxPages; page++ {
 		games, err := c.FetchPage(ctx, page)
 		if err != nil {
@@ -130,19 +163,83 @@ func (c *Client) FetchAll(ctx context.Context) ([]Game, error) {
 		if len(games) == 0 {
 			return all, nil
 		}
-		all = append(all, games...)
+		for _, g := range games {
+			if seen[g.AppID] {
+				continue
+			}
+			seen[g.AppID] = true
+			all = append(all, g)
+		}
 	}
 	return nil, fmt.Errorf("fetch SteamSpy catalog: exceeded %d pages without an empty page", MaxPages)
 }
 
-// FetchPopularCatalog fetches all pages and keeps only games with
-// at least MinTotalReviews total reviews.
+// FetchPopularCatalog returns the popular (>= MinTotalReviews)
+// catalog, honouring SteamSpy's API rules (see cache.go):
+//
+//   - With a cache file wired (CachePath set) and a cache younger
+//     than the TTL (24h by default), the cached catalog is returned
+//     with no HTTP at all — SteamSpy refreshes its data once a day
+//     and asks callers not to request the same data more than once
+//     per 24 hours.
+//   - Otherwise all pages are fetched (paced at one request per
+//     60s by the production client, retrying HTTP 500s and
+//     non-JSON 200 responses within that rate) and the fresh result
+//     is cached before returning. A cache-write failure is logged
+//     and the fresh data still returns — the next call simply
+//     refetches.
+//   - If the fetch fails and any cache exists (even stale), the
+//     cached catalog is returned instead of an error: a SteamSpy
+//     outage degrades to yesterday's popularity list rather than
+//     failing the whole scan. Cancellation is the exception — a
+//     cancelled context returns the fetch error, never the cache,
+//     so shutdown is never masked by a fallback.
+//   - With no cache available and no successful fetch, the fetch
+//     error is returned wrapped with the page context.
+//
+// Without a CachePath the cache is disabled and every call fetches
+// live (the behaviour tests and the live smoke test rely on).
 func (c *Client) FetchPopularCatalog(ctx context.Context) ([]Game, error) {
-	all, err := c.FetchAll(ctx)
-	if err != nil {
-		return nil, err
+	fetchLive := func() ([]Game, error) {
+		all, err := c.FetchAll(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return FilterPopular(all), nil
 	}
-	return FilterPopular(all), nil
+
+	if !c.cacheEnabled() {
+		return fetchLive()
+	}
+
+	cached, fetchedAt, haveCache := c.loadCache()
+	if haveCache && c.cacheFresh(fetchedAt) {
+		c.logCache("steamspy catalog served from cache (within TTL)", fetchedAt, len(cached))
+		return cached, nil
+	}
+
+	popular, err := fetchLive()
+	if err != nil {
+		if ctx.Err() == nil && haveCache {
+			if c.HTTP != nil && c.HTTP.Logger != nil {
+				c.HTTP.Logger.Warn("steamspy catalog fetch failed; using cached catalog", "error", err, "cached_games", len(cached), "cached_at", fetchedAt.Format(time.RFC3339))
+			}
+			return cached, nil
+		}
+		return nil, fmt.Errorf("fetch SteamSpy catalog: %w", err)
+	}
+	if saveErr := c.saveCache(popular, c.now()); saveErr != nil {
+		// Fresh data in hand beats a broken cache file: log it and
+		// return the data. The next call will refetch.
+		c.logWarn("steamspy catalog fetched but cache save failed; returning fresh data", "error", saveErr)
+	}
+	return popular, nil
+}
+
+func (c *Client) logCache(msg string, fetchedAt time.Time, games int) {
+	if c.HTTP != nil && c.HTTP.Logger != nil {
+		c.HTTP.Logger.Info(msg, "cached_games", games, "cached_at", fetchedAt.Format(time.RFC3339))
+	}
 }
 
 // FilterPopular keeps games whose total reviews (positive+negative)

@@ -38,8 +38,8 @@ type Entry struct {
 	Name             string
 	TotalReviews     int // positive + negative reviews, for sorting
 	DiscountPercent  int
-	UAFinalFormatted string // e.g. "249 ₴"
-	USFinalFormatted string // e.g. "$5.99"
+	UAFinalFormatted string // e.g. "249 ₴"; empty only for single-region fallback games
+	USFinalFormatted string // e.g. "$5.99"; empty only for single-region fallback games
 }
 
 // Plan is one digest, fully decided before anything is posted: the
@@ -139,10 +139,24 @@ func MoreLine(leftOut int) string {
 // Steam's formatted UAH/USD final prices. Example:
 //
 //	[Game Name](https://store.steampowered.com/app/570/) — -75% — 249 ₴ / $5.99
+//
+// Single-region fallback: when Steam returned no price for one
+// region (cc=ua success:false apps retried with cc=us, or the
+// reverse), that side's formatted price is empty and the line
+// shows only the price that exists — e.g. "— -65% — $3.49". A
+// price is never duplicated into the other region's slot.
 func FormatLine(e Entry) string {
-	return fmt.Sprintf("[%s](https://store.steampowered.com/app/%d/) — -%d%% — %s / %s",
-		SanitizeName(e.Name), e.AppID, e.DiscountPercent,
-		strings.TrimSpace(e.UAFinalFormatted), strings.TrimSpace(e.USFinalFormatted))
+	ua := strings.TrimSpace(e.UAFinalFormatted)
+	us := strings.TrimSpace(e.USFinalFormatted)
+	prices := ua
+	switch {
+	case ua != "" && us != "":
+		prices = ua + " / " + us
+	case ua == "":
+		prices = us
+	}
+	return fmt.Sprintf("[%s](https://store.steampowered.com/app/%d/) — -%d%% — %s",
+		SanitizeName(e.Name), e.AppID, e.DiscountPercent, prices)
 }
 
 // SanitizeName makes a display name safe to embed in Markdown link
