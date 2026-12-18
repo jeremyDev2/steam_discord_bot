@@ -91,18 +91,24 @@ func run(logger *slog.Logger) error {
 	//    /digest is real as of ticket 03: same scan, then the
 	//    digest engine's selection/format/chunk rules, posted to
 	//    the configured channel through the sender adapter.
+	//    /rescan is real as of ticket 05: the same digest run with
+	//    the normal cap, retrying a scan that previously failed
+	//    (its failure already posted a channel notice from the
+	//    shared digest core in internal/pipeline).
 	steamSpy := catalog.NewClient("")
 	steamSpy.HTTP.Logger = logger
 	steamClient := steam.NewClient("")
 	steamClient.HTTP.Logger = logger
 	scanService := pipeline.New(steamSpy, steamClient, store, logger)
-	// One sender adapter shared by /digest and the scheduler:
-	// both post through the exact same path.
+	// One sender adapter shared by /digest, /rescan, failure
+	// notices and the scheduler: all post through the exact same
+	// path.
 	sender := bot.NewDiscordSender(session)
 
 	b := bot.New(cfg.OwnerUserID, bot.NewDiscordResponder(session), logger)
 	b.Register("refresh-catalog", scanService.RefreshCatalogHandler())
 	b.Register("digest", scanService.DigestHandler(sender, cfg.ChannelID))
+	b.Register("rescan", scanService.RescanHandler(sender, cfg.ChannelID))
 	session.AddHandler(b.Handle)
 
 	// 5. Register the slash commands once the gateway says Ready:

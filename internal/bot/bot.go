@@ -88,8 +88,9 @@ type Bot struct {
 }
 
 // New creates a Bot for the given owner user ID. /help works
-// immediately; /digest, /rescan, and /refresh-catalog are safe stubs
-// until their tickets replace them via Register.
+// immediately; /digest, /rescan, and /refresh-catalog start as safe
+// stubs until main replaces them with their real handlers via
+// Register (all three are real as of tickets 02/03/05).
 func New(ownerID string, responder Responder, logger *slog.Logger) *Bot {
 	if logger == nil {
 		logger = slog.Default()

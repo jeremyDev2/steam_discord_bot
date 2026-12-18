@@ -25,6 +25,7 @@ import (
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/bot"
 	"github.com/jeremyDev2/steam_discord_bot/internal/catalog"
+	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 	"github.com/jeremyDev2/steam_discord_bot/internal/state"
 	"github.com/jeremyDev2/steam_discord_bot/internal/steam"
 )
@@ -251,7 +252,16 @@ func (s *Service) RefreshCatalogHandler() bot.Handler {
 			return "A scan is already in progress. Try again in a moment.", nil
 		}
 		if err != nil {
-			s.logger.Error("catalog refresh failed", "error", err)
+			// A standalone refresh posts no digest, so it gets no
+			// channel notice — the owner invoked it and sees this
+			// ephemeral reply immediately. The rate-limit case is
+			// still called out (the retry-later recovery differs
+			// from a generic failure) without leaking internals.
+			rateLimited := httpclient.IsRateLimited(err)
+			s.logger.Error("catalog refresh failed", "rate_limited", rateLimited, "error", err)
+			if rateLimited {
+				return "Catalog refresh failed: rate-limited — please try again later.", nil
+			}
 			return "Catalog refresh failed. Please try again later.", nil
 		}
 		return fmt.Sprintf("Catalog refreshed: %d popular paid games qualified (%d currently discounted).",

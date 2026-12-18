@@ -501,9 +501,10 @@ func TestIntegrationDigestMidChunkPostFailureDoesNotAdvanceState(t *testing.T) {
 	assert.Empty(t, store.Snapshot().LastReportedDiscountPercent)
 }
 
-// A failed scan (Steam 500) posts no digest and advances no
-// state; once Steam recovers, the same command succeeds.
-func TestIntegrationDigestScanFailurePostsNothingAndAdvancesNothing(t *testing.T) {
+// A failed scan (Steam 500) posts no digest — only the generic
+// scan-failed channel notice (ticket 05) — and advances no state;
+// once Steam recovers, the same command succeeds.
+func TestIntegrationDigestScanFailurePostsOnlyNoticeAndAdvancesNothing(t *testing.T) {
 	specs := []digestGameSpec{
 		discountedSpec(400, 30_000, 50),
 		discountedSpec(401, 20_000, 50),
@@ -522,11 +523,15 @@ func TestIntegrationDigestScanFailurePostsNothingAndAdvancesNothing(t *testing.T
 
 	sender := &fakeSender{}
 	reply := dispatchDigest(t, svc, sender, ownerID, false)
-	assert.Equal(t, "Digest failed. Please try again later.", reply)
-	assert.Empty(t, sender.sent(), "no partial digest may be posted after a failed scan")
+	assert.Equal(t, "Scan failed — see the channel notice, try /rescan later.", reply)
+	require.Len(t, sender.sent(), 1, "a failed scan posts exactly one channel notice and no digest")
+	assert.Equal(t, sentMessage{channelID: testChannelID, content: pipeline.ScanFailedNotice}, sender.sent()[0])
+	assert.Equal(t, []string{pipeline.ScanFailedNotice}, sender.lines(),
+		"no partial digest may be posted after a failed scan")
 	assert.Equal(t, before, stateBytes(t, path))
 
 	st.setStatus("400|ua", 0) // Steam recovers
+	sender.reset()
 	reply = dispatchDigest(t, svc, sender, ownerID, false)
 	assert.Equal(t, "Digest sent: 2 games.", reply)
 	require.Len(t, sender.lines(), 2)
