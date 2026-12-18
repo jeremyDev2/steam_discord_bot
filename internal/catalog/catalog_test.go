@@ -81,6 +81,8 @@ func testCatalogClient(baseURL string) *catalog.Client {
 	h.MinInterval = 0
 	h.InitialBackoff = time.Millisecond
 	h.MaxBackoff = 5 * time.Millisecond
+	h.RateLimitInitialBackoff = time.Millisecond
+	h.RateLimitMaxBackoff = 5 * time.Millisecond
 	return catalog.NewClientWithHTTP(h)
 }
 

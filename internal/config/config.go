@@ -24,6 +24,13 @@ const (
 	// the first ones in SteamSpy catalog order (owners descending,
 	// so the top games), instead of the whole ~2,000-game catalog.
 	DefaultScanLimit = 100
+	// DefaultAppDetailsMinInterval is the default
+	// APPDETAILS_MIN_INTERVAL: the minimum spacing between the
+	// start of two Steam appdetails requests (cc=ua, cc=us and
+	// fallback calls alike). 2s keeps even back-to-back scans
+	// under the commonly reported ~200-requests-per-5-minutes
+	// store limit; see internal/steam.DefaultMinInterval.
+	DefaultAppDetailsMinInterval = 2 * time.Second
 )
 
 // Config is the validated bot configuration.
@@ -45,6 +52,11 @@ type Config struct {
 	// first ScanLimit games in SteamSpy catalog order. Validated > 0;
 	// see DefaultScanLimit.
 	ScanLimit int
+	// AppDetailsMinInterval is the minimum spacing between the
+	// start of two Steam appdetails requests. Validated > 0
+	// (a Go duration such as "2s" or "500ms"); see
+	// DefaultAppDetailsMinInterval.
+	AppDetailsMinInterval time.Duration
 }
 
 // Load reads the configuration from the real process environment.
@@ -111,6 +123,23 @@ func Parse(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("SCAN_LIMIT must be a positive number of games (e.g. %d)", DefaultScanLimit)
 		}
 		cfg.ScanLimit = n
+	}
+
+	// APPDETAILS_MIN_INTERVAL is optional and defaults to
+	// DefaultAppDetailsMinInterval. When set it must be a positive
+	// Go duration ("2s", "500ms", ...): zero or negative would
+	// disable the pacing that keeps scans under Steam's
+	// appdetails rate limit. Lower it only if you understand the
+	// trade-off; the default is the conservative one.
+	interval := strings.TrimSpace(getenv("APPDETAILS_MIN_INTERVAL"))
+	if interval == "" {
+		cfg.AppDetailsMinInterval = DefaultAppDetailsMinInterval
+	} else {
+		d, err := time.ParseDuration(interval)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("APPDETAILS_MIN_INTERVAL must be a positive duration such as %q", DefaultAppDetailsMinInterval.String())
+		}
+		cfg.AppDetailsMinInterval = d
 	}
 
 	return cfg, nil

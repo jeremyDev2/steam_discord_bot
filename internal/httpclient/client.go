@@ -7,8 +7,10 @@
 // steam packages only describe *what* to fetch, while this package
 // decides *how politely* to fetch it. Keeping it tiny and explicit is
 // deliberate — a beginner should be able to read the whole retry loop
-// in one sitting (SPEC.md §4.4: ~100 ms between requests, bounded
-// exponential backoff, honour Retry-After when present).
+// in one sitting (SPEC.md §4.4: polite spacing between requests,
+// bounded exponential backoff for transient errors, and a much
+// longer, capped backoff plus a shared cooldown for HTTP 429 —
+// honouring Retry-After when the server sends one).
 package httpclient
 
 import (
@@ -35,12 +37,25 @@ const (
 	DefaultInitialBackoff = 1 * time.Second
 	DefaultMaxBackoff     = 30 * time.Second
 	DefaultTimeout        = 15 * time.Second
-	// MaxRetryAfter caps a server-supplied Retry-After wait. It is
-	// separate from MaxBackoff (which caps our own exponential
-	// backoff) so a polite server instruction is honoured as sent,
-	// up to a sane bound, instead of being shrunk by test-scale
-	// backoff settings.
-	MaxRetryAfter = 30 * time.Second
+	// Defaults for HTTP 429 (rate limited). These are deliberately
+	// far longer than the generic transient backoff above: the old
+	// 1s/2s/4s sequence is exactly what kept re-tripping Steam's
+	// appdetails limit during repeated scans. A 429 now waits
+	// 30s, then 60s, then 120s (capped) before the client gives up
+	// and the caller fails the scan with the rate-limit notice.
+	// Callers that need a different pace (the Steam appdetails
+	// client sets its own request interval) override the fields,
+	// never these constants.
+	DefaultRateLimitInitialBackoff = 30 * time.Second
+	DefaultRateLimitMaxBackoff     = 2 * time.Minute
+	// MaxRetryAfter caps a server-supplied Retry-After wait. A
+	// Retry-After value is honoured as sent up to this bound (and,
+	// for clients configured with a smaller RateLimitMaxBackoff,
+	// up to that smaller cap instead), so a polite server
+	// instruction is never shrunk by test-scale backoff settings —
+	// but a bug or hostile server also cannot park a scan for
+	// hours.
+	MaxRetryAfter = DefaultRateLimitMaxBackoff
 )
 
 // fallbackHTTP is used when a Client is built as a struct literal
@@ -96,9 +111,22 @@ type Client struct {
 	// InitialBackoff is the wait before the first retry; each
 	// further retry doubles it, up to MaxBackoff.
 	InitialBackoff time.Duration
-	// MaxBackoff caps both exponential backoff and any
-	// server-supplied Retry-After wait.
+	// MaxBackoff caps the generic exponential backoff (used for
+	// 5xx and network errors). HTTP 429 uses the separate
+	// RateLimit* pair below instead.
 	MaxBackoff time.Duration
+	// RateLimitInitialBackoff is the wait before the first retry
+	// after an HTTP 429; each further 429 retries after double the
+	// previous wait, up to RateLimitMaxBackoff. Zero means
+	// DefaultRateLimitInitialBackoff. This is deliberately much
+	// longer than InitialBackoff: a 429 means the server has told
+	// us to slow down, and retrying seconds later just re-trips
+	// the limit.
+	RateLimitInitialBackoff time.Duration
+	// RateLimitMaxBackoff caps both the HTTP 429 exponential
+	// backoff and any server-supplied Retry-After wait. Zero
+	// means DefaultRateLimitMaxBackoff.
+	RateLimitMaxBackoff time.Duration
 	// Logger, when set, records each retry. Nil disables logging.
 	Logger *slog.Logger
 	// RetryDecodeErrors, when true, treats a 200 response that
@@ -110,22 +138,30 @@ type Client struct {
 	// Steam appdetails client relies on.
 	RetryDecodeErrors bool
 
-	// throttleMu guards lastRequest so concurrent callers cannot
-	// bunch their requests together.
-	throttleMu  sync.Mutex
-	lastRequest time.Time
+	// throttleMu guards lastRequest and cooldownUntil so
+	// concurrent callers cannot bunch their requests together —
+	// and, after a 429, cannot keep hammering the host during
+	// the cooldown (see beginRateLimitCooldown).
+	throttleMu    sync.Mutex
+	lastRequest   time.Time
+	cooldownUntil time.Time
 }
 
 // New creates a Client for baseURL with the spec's polite defaults:
-// 100 ms between requests, up to 3 retries starting at 1 s backoff.
+// 100 ms between requests, up to 3 retries starting at 1 s generic
+// backoff, and the much longer 429 backoff above. Per-host callers
+// override MinInterval for their own documented rate (SteamSpy:
+// 60s; Steam appdetails: see internal/steam).
 func New(baseURL string) *Client {
 	return &Client{
-		BaseURL:        baseURL,
-		HTTP:           &http.Client{Timeout: DefaultTimeout},
-		MinInterval:    DefaultMinInterval,
-		MaxRetries:     DefaultMaxRetries,
-		InitialBackoff: DefaultInitialBackoff,
-		MaxBackoff:     DefaultMaxBackoff,
+		BaseURL:                 baseURL,
+		HTTP:                    &http.Client{Timeout: DefaultTimeout},
+		MinInterval:             DefaultMinInterval,
+		MaxRetries:              DefaultMaxRetries,
+		InitialBackoff:          DefaultInitialBackoff,
+		MaxBackoff:              DefaultMaxBackoff,
+		RateLimitInitialBackoff: DefaultRateLimitInitialBackoff,
+		RateLimitMaxBackoff:     DefaultRateLimitMaxBackoff,
 	}
 }
 
@@ -133,8 +169,13 @@ func New(baseURL string) *Client {
 // transient failures, and decodes a 200 response body as JSON into
 // out. path should start with "/" (e.g. "/api/appdetails").
 //
-// Transient means: network errors, HTTP 429, and HTTP 5xx. Other
-// statuses (e.g. 404) fail immediately. JSON decode errors also fail
+// Transient means: network errors, HTTP 429, and HTTP 5xx. A 429
+// is retried after a much longer, capped wait (Retry-After when
+// sent, otherwise 30s doubling to a 2m cap by default) and starts
+// a client-wide cooldown every other caller must honour; exhausting
+// the retries still leaves that cooldown in force for the next
+// call, and the error wraps ErrRateLimited. Other statuses (e.g.
+// 404) fail immediately. JSON decode errors also fail
 // immediately unless RetryDecodeErrors is set (SteamSpy's overloaded
 // plain-text 200 responses), in which case they retry like other
 // transient failures — always spaced by MinInterval/backoff, never
@@ -215,14 +256,48 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out
 			if !isRetryableStatus(status) {
 				return lastErr
 			}
+			if status == http.StatusTooManyRequests {
+				// A 429 gets the long, capped rate-limit
+				// treatment — never the 1s/2s/4s generic
+				// backoff, which re-tripped Steam's limit
+				// almost immediately. The wait is the
+				// server's Retry-After when it sent one,
+				// otherwise our exponential sequence
+				// (30s, 60s, 120s capped by default). It is
+				// recorded as a client-wide cooldown
+				// *before* sleeping or giving up, so other
+				// callers — the next app, a cc fallback, a
+				// concurrent goroutine — cannot keep
+				// hammering this host during the wait, and
+				// so the cooldown survives even when this
+				// call exhausts its retries and the scan
+				// aborts: the next attempt starts only
+				// after the cooldown expires.
+				delay := c.rateLimitDelay(attempt, retryAfter, hasRetryAfter)
+				c.beginRateLimitCooldown(path, delay, hasRetryAfter)
+				if attempt == attempts-1 {
+					break
+				}
+				c.logRetry(path, attempt+1, lastErr, delay)
+				if err := sleepContext(ctx, delay); err != nil {
+					return fmt.Errorf("GET %s: %w", path, err)
+				}
+				continue
+			}
 			if attempt == attempts-1 {
 				break
 			}
 			delay := c.backoff(attempt)
 			if hasRetryAfter {
+				// A Retry-After on a non-429 transient
+				// status (e.g. 503) is honoured too, up
+				// to MaxRetryAfter, as before.
 				delay = retryAfter
 				if delay > MaxRetryAfter {
 					delay = MaxRetryAfter
+				}
+				if delay < 0 {
+					delay = 0
 				}
 			}
 			c.logRetry(path, attempt+1, lastErr, delay)
@@ -273,17 +348,84 @@ func (c *Client) effectiveMaxBackoff() time.Duration {
 	return c.MaxBackoff
 }
 
+func (c *Client) effectiveRateLimitInitialBackoff() time.Duration {
+	if c.RateLimitInitialBackoff <= 0 {
+		return DefaultRateLimitInitialBackoff
+	}
+	return c.RateLimitInitialBackoff
+}
+
+func (c *Client) effectiveRateLimitMaxBackoff() time.Duration {
+	if c.RateLimitMaxBackoff <= 0 {
+		return DefaultRateLimitMaxBackoff
+	}
+	return c.RateLimitMaxBackoff
+}
+
+// rateLimitDelay is the wait after a 429 on attempt (0-based): the
+// server's Retry-After when present, otherwise the 429 exponential
+// sequence. Either way the result is capped at the effective
+// rate-limit maximum, so waits stay bounded even against a server
+// asking for something absurd.
+func (c *Client) rateLimitDelay(attempt int, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
+	var delay time.Duration
+	if hasRetryAfter {
+		delay = retryAfter
+	} else {
+		delay = exponentialBackoff(c.effectiveRateLimitInitialBackoff(), c.effectiveRateLimitMaxBackoff(), attempt)
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	if max := c.effectiveRateLimitMaxBackoff(); delay > max {
+		delay = max
+	}
+	return delay
+}
+
+// beginRateLimitCooldown records that no request may start until
+// delay has elapsed from now. Every caller sharing this client
+// honours it in waitForSlot, reservations included, so concurrent
+// goroutines are spread out after the cooldown instead of waking
+// as a burst. The longest outstanding cooldown wins: a later,
+// shorter 429 never shortens an earlier wait the server asked for.
+func (c *Client) beginRateLimitCooldown(path string, delay time.Duration, hasRetryAfter bool) {
+	if delay <= 0 {
+		return
+	}
+	until := time.Now().Add(delay)
+	c.throttleMu.Lock()
+	if until.After(c.cooldownUntil) {
+		c.cooldownUntil = until
+	}
+	c.throttleMu.Unlock()
+	if c.Logger != nil {
+		c.Logger.Warn("rate-limit cooldown started; requests to this host will wait",
+			"path", path, "delay", delay, "retry_after_honoured", hasRetryAfter)
+	}
+}
+
 // backoff returns InitialBackoff doubled attempt times, capped at
 // MaxBackoff. attempt is 0 for the wait before the first retry.
 func (c *Client) backoff(attempt int) time.Duration {
-	delay := c.effectiveInitialBackoff()
+	delay := exponentialBackoff(c.effectiveInitialBackoff(), c.effectiveMaxBackoff(), attempt)
+	return c.capDelay(delay)
+}
+
+// exponentialBackoff returns initial doubled attempt times, capped
+// at max. attempt is 0 for the wait before the first retry.
+func exponentialBackoff(initial, max time.Duration, attempt int) time.Duration {
+	delay := initial
 	for i := 0; i < attempt; i++ {
 		delay *= 2
-		if delay >= c.effectiveMaxBackoff() {
-			return c.effectiveMaxBackoff()
+		if delay >= max {
+			return max
 		}
 	}
-	return c.capDelay(delay)
+	if delay > max {
+		return max
+	}
+	return delay
 }
 
 func (c *Client) capDelay(d time.Duration) time.Duration {
@@ -299,17 +441,25 @@ func (c *Client) capDelay(d time.Duration) time.Duration {
 // waitForSlot reserves the next allowed request start time and
 // sleeps until it arrives. Reserving under the mutex (rather than
 // sleeping while holding it) keeps concurrent callers evenly spaced
-// instead of letting them all wake up at once.
+// instead of letting them all wake up at once. The reserved slot is
+// the latest of: now, the previous request start plus MinInterval,
+// and any outstanding 429 cooldown — so no caller can start a
+// request during a rate-limit cooldown, and callers queued behind
+// one are released one MinInterval apart, not as a burst. The
+// cooldown applies even when MinInterval is zero.
 func (c *Client) waitForSlot(ctx context.Context) error {
 	interval := c.MinInterval
-	if interval <= 0 {
-		return ctx.Err()
+	if interval < 0 {
+		interval = 0
 	}
 	c.throttleMu.Lock()
 	now := time.Now()
 	slot := now
-	if c.lastRequest.Add(interval).After(now) {
-		slot = c.lastRequest.Add(interval)
+	if next := c.lastRequest.Add(interval); next.After(slot) {
+		slot = next
+	}
+	if c.cooldownUntil.After(slot) {
+		slot = c.cooldownUntil
 	}
 	c.lastRequest = slot
 	c.throttleMu.Unlock()

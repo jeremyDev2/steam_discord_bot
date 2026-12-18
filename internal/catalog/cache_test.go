@@ -25,6 +25,8 @@ func cachedClient(t *testing.T, baseURL string, now *time.Time) *catalog.Client 
 	h.MinInterval = 0
 	h.InitialBackoff = time.Millisecond
 	h.MaxBackoff = 5 * time.Millisecond
+	h.RateLimitInitialBackoff = time.Millisecond
+	h.RateLimitMaxBackoff = 5 * time.Millisecond
 	c := catalog.NewClientWithHTTP(h)
 	c.CachePath = filepath.Join(t.TempDir(), catalog.CacheFileName)
 	c.Now = func() time.Time { return *now }

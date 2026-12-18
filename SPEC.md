@@ -360,12 +360,16 @@ which case the deviation and its reason belong in the commit/PR description.
   (trimmed of surrounding whitespace). Never format currency ourselves —
   locale formatting errors are thereby impossible.
 - **Politeness and retries:** scan sequentially (simplest correct approach)
-  with a small delay between requests (start with ~100 ms; a named constant
-  the owner can tune). On HTTP 429, 5xx, or network errors, retry with
-  bounded exponential backoff (e.g. start 1 s, doubling, 3 attempts max),
-  honouring `Retry-After` if present and the code stays simple. Exhausted
-  retries or an unexpected/malformed response for any game fails the whole
-  scan (§4.10).
+  with a conservative delay between requests (see the rate-limit
+  deviation below; the interval is the `APPDETAILS_MIN_INTERVAL`
+  setting, default 2 s). On HTTP 429, retry only after a materially
+  longer capped wait — Steam's `Retry-After` when present, otherwise
+  30 s doubling to a 2 min cap — under a client-wide cooldown no
+  caller may fire during; on 5xx or network errors, retry with the
+  bounded generic exponential backoff (start 1 s, doubling). Attempts
+  stay bounded (3 retries after the first). Exhausted retries or an
+  unexpected/malformed response for any game fails the whole scan
+  (§4.10) with the rate-limit outcome preserved for the notice.
 - *Deviation (scan/rescan fix):* a `success: false` (or missing-entry /
   missing-data) appdetails response is app-specific, not systemic — it
   wraps `steam.ErrUnavailable`. When `cc=ua` is unavailable the app is
@@ -378,6 +382,25 @@ which case the deviation and its reason belong in the commit/PR description.
   cc=us fetch is unavailable is likewise kept with its UAH price only.
   Systemic failures (429/5xx/network/malformed after retries) still fail
   the whole scan (§4.10).
+- *Deviation (appdetails rate-limit fix):* repeated owner scans at the
+  original ~100 ms spacing with 1 s/2 s/4 s retries tripped Steam's
+  appdetails limit (HTTP 429) almost immediately and aborted the scan.
+  All appdetails calls — cc=ua, the discounted-game cc=us follow-up,
+  and the cc=ua → cc=us fallback — now share one paced HTTP client:
+  requests start at least `APPDETAILS_MIN_INTERVAL` apart (default
+  2 s, chosen so even back-to-back scans stay under the commonly
+  reported ~200-requests-per-5-minutes store limit). On HTTP 429 the
+  client honours `Retry-After` when present (capped at 2 min),
+  otherwise waits 30 s doubling to a 2 min cap, and records a
+  client-wide cooldown: no caller on that client — next app,
+  fallback, concurrent goroutine, or the next scan attempt — may
+  start a request until it expires, and queued callers are released
+  one interval apart. The cooldown is set on every 429, including
+  the terminal one, so a scan that exhausts its retries still leaves
+  the client quiet until the wait has elapsed; the next run then
+  proceeds normally (no unbounded spinning: at most 3 retries after
+  the first attempt, then the §4.10 rate-limit notice). The cc
+  fallback and per-app missing-region behaviour above are unchanged.
 
 ### 4.5 Discount-change detection and state
 
@@ -463,10 +486,12 @@ Configuration is environment-only:
 | `DATA_DIR` | no | `./data` | Directory for `state.json`. In Docker: `/data`. |
 | `TIMEZONE` | no | `Europe/Kyiv` | Scheduler timezone (IANA name). |
 | `SCAN_LIMIT` | no | `100` | Catalog games priced per scan: the first `SCAN_LIMIT` in SteamSpy catalog order (owners descending). Positive integer; larger values fetch more 60 s-paced pages. |
+| `APPDETAILS_MIN_INTERVAL` | no | `2s` | Minimum spacing between the start of two Steam appdetails requests (`cc=ua`, `cc=us` and fallback calls alike). Positive Go duration (e.g. `2s`, `500ms`). |
 
 Startup validation: all required variables non-empty; `CHANNEL_ID` and
 `OWNER_USER_ID` must be numeric Discord snowflakes; `TIMEZONE` must load via
-`time.LoadLocation`; `SCAN_LIMIT`, when set, must be a positive integer.
+`time.LoadLocation`; `SCAN_LIMIT`, when set, must be a positive integer;
+`APPDETAILS_MIN_INTERVAL`, when set, must be a positive duration.
 Any failure → log the variable name (never the token
 value) and exit non-zero before connecting to Discord.
 
@@ -538,7 +563,7 @@ Rules:
 |---|---|
 | SteamSpy catalog fetch fails (after retries) | Fall back to the cached catalog (24h disk cache, else the persisted `state.json` catalog) and continue; only with no catalog at all: abort the digest, post the channel notice, reported-discount state untouched. |
 | Appdetails `success:false` / missing data for one app | Retry with the other region (`cc=ua` → `cc=us`); if both are unavailable, skip/log/count that app (history preserved) and continue the scan. |
-| Appdetails rate-limited (429) / 5xx / network, retries exhausted; malformed/unexpected response | Abort the **whole** scan. **No partial digest.** Post the channel notice. Reported-discount state does not advance. |
+| Appdetails rate-limited (429) / 5xx / network, retries exhausted; malformed/unexpected response | Abort the **whole** scan. **No partial digest.** Post the channel notice. Reported-discount state does not advance. A 429 is retried only after `Retry-After` or the long capped backoff (30 s doubling to 2 min) under a client-wide cooldown, and the terminal 429's cooldown remains in force for the next attempt — bounded by the attempt limit, never unbounded spinning (§4.4 deviation). |
 | SteamSpy answers 200 with non-JSON (e.g. overloaded plain text) | Retried within the `request=all` rate limit (one request per 60s) like other transient failures; exhausted retries behave as a catalog fetch failure (cache fallback above). Exception: the single probe page after a short page (§4.3) is not retried — its failure (500/non-JSON/empty) completes the fetch with the entries collected so far. |
 | One or more chunks fail to post to Discord | Log the error with context; do not advance reported state for entries not successfully posted (a retry may re-send a chunk — an accepted v1 limitation; keep the code simple). |
 | Channel notice itself fails to post | Log only. |

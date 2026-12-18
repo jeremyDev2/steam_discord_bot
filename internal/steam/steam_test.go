@@ -88,6 +88,8 @@ func testSteamClient(baseURL string) *steam.Client {
 	h.MinInterval = 0
 	h.InitialBackoff = time.Millisecond
 	h.MaxBackoff = 5 * time.Millisecond
+	h.RateLimitInitialBackoff = time.Millisecond
+	h.RateLimitMaxBackoff = 5 * time.Millisecond
 	h.MaxRetries = 1
 	return steam.NewClientWithHTTP(h)
 }
@@ -145,4 +147,47 @@ func TestNewClientDefaultsAndInjectableBaseURL(t *testing.T) {
 	assert.Equal(t, steam.DefaultBaseURL, steam.NewClient("").HTTP.BaseURL,
 		"empty base URL selects the real Steam store host used by main")
 	assert.Equal(t, "http://example.test", steam.NewClient("http://example.test").HTTP.BaseURL)
+
+	// Appdetails pacing defaults: a conservative 2s spacing and
+	// the httpclient package's long 429 backoff, so a client built
+	// the production way (main then applies
+	// APPDETAILS_MIN_INTERVAL on top) can never scan at the old
+	// 100ms / 1s-backoff pace.
+	c := steam.NewClient("")
+	assert.Equal(t, steam.DefaultMinInterval, c.HTTP.MinInterval)
+	assert.Equal(t, 2*time.Second, c.HTTP.MinInterval)
+	assert.Equal(t, httpclient.DefaultRateLimitInitialBackoff, c.HTTP.RateLimitInitialBackoff)
+	assert.Equal(t, httpclient.DefaultRateLimitMaxBackoff, c.HTTP.RateLimitMaxBackoff)
+	assert.True(t, c.HTTP.RateLimitInitialBackoff >= 30*time.Second,
+		"first 429 wait is materially longer than the old 1s")
+}
+
+// Every appdetails request — cc=ua, the cc=us follow-up for a
+// discounted game, and a later call for the next app — is spaced
+// by the same MinInterval on the shared client. (The cc fallback
+// path itself is exercised end to end in the pipeline tests.)
+func TestFetchAppDetailsPacesAcrossRegions(t *testing.T) {
+	var muHits []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muHits = append(muHits, time.Now())
+		fmt.Fprint(w, `{"400":{"success":true,"data":{"type":"game","name":"Sale Game","is_free":false,"price_overview":{"initial":100,"final":50,"initial_formatted":"x","final_formatted":"$5.99","discount_percent":50}}}}`)
+	}))
+	defer server.Close()
+
+	h := httpclient.New(server.URL)
+	h.MinInterval = 80 * time.Millisecond
+	h.RateLimitInitialBackoff = time.Millisecond
+	h.RateLimitMaxBackoff = 5 * time.Millisecond
+	c := steam.NewClientWithHTTP(h)
+
+	_, err := c.FetchAppDetails(context.Background(), 400, "ua")
+	require.NoError(t, err)
+	_, err = c.FetchAppDetails(context.Background(), 400, "us")
+	require.NoError(t, err)
+	_, err = c.FetchAppDetails(context.Background(), 400, "ua")
+	require.NoError(t, err)
+
+	require.Len(t, muHits, 3)
+	assert.GreaterOrEqual(t, muHits[1].Sub(muHits[0]), 60*time.Millisecond, "cc=us call is paced after cc=ua")
+	assert.GreaterOrEqual(t, muHits[2].Sub(muHits[1]), 60*time.Millisecond, "next call is paced after cc=us")
 }
