@@ -10,7 +10,7 @@
 
 </div>
 
-> Steam runs constant sales, but noticing a good discount on a game you actually care about means checking the store yourself — past thousands of discounted demos, DLC, and obscure free-to-play titles. This bot does the watching for you: every **Monday at 09:00 (Europe/Kyiv)** it posts a clean, plain-text digest of *newly discounted, genuinely popular* paid games to one Discord channel — complete with discount percent and prices in both UAH and USD. No repeats, no noise, no embeds — just clickable game links you can scan in seconds.
+> Steam runs constant sales, but noticing a good discount on a game you actually care about means checking the store yourself — past thousands of discounted demos, DLC, and obscure free-to-play titles. This bot does the watching for you: every **Monday at 09:00 (Europe/Kyiv)** it posts a clean digest of *newly discounted, genuinely popular* paid games to one Discord channel — one compact rich embed with every game's discount percent and prices in both UAH and USD, and Discord's automatic Steam preview cards suppressed so the list stays scannable. No repeats, no noise — just clickable game links you can scan in seconds.
 
 The full product and implementation specification lives in [SPEC.md](SPEC.md), and the incremental build plan in [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/).
 
@@ -36,7 +36,7 @@ The full product and implementation specification lives in [SPEC.md](SPEC.md), a
 - **🎯 Only games worth your time** — paid base games (`type: game`, not free-to-play) with at least 10,000 total Steam reviews. No DLC, demos, bundles, or soundtracks.
 - **⚡ Fast by default** — every scan prices only the first `SCAN_LIMIT` catalog games (100 by default: the top games in SteamSpy's owners-descending catalog order), logged as `selected N of M catalog games`. The catalog fetch stops once the limit is covered — page 0 alone at the default — instead of pacing through the whole catalog at 60 s per page and then pricing ~2,000 games one by one.
 - **🔔 New & deepened sales only** — a sale already reported at the same discount is never repeated, but if its discount deepens (−50% → −75%) it shows up again. Sales that ended are forgotten, so their next sale counts as new.
-- **💱 Both prices, always** — every line shows the discount and Steam's own formatted final prices in UAH and USD, e.g. `[Game Name](https://store.steampowered.com/app/<appid>/) — -75% — 249 ₴ / $5.99`.
+- **💱 Both prices, always** — every line shows the emphasized discount and Steam's own formatted prices in UAH and USD, current price bold and original struck through, e.g. `[Game Name](https://store.steampowered.com/app/<appid>/) — **-75%** — **249 ₴** ~~996 ₴~~ / **$5.99** ~~$19.99~~`, inside one compact `Steam Sales Digest` embed (Steam-blue accent, scan timestamp, and a footer counting the deals shown) with automatic Steam link-preview cards suppressed.
 - **🔒 Owner-only by design** — a single configured user ID may run commands; everyone else gets an ephemeral refusal and nothing happens. All command replies are ephemeral, so control chatter never clutters the channel.
 - **🛡️ All-or-nothing scans** — appdetails requests are paced at `APPDETAILS_MIN_INTERVAL` (2 s by default, across both regions and every fallback call) so normal scans do not trip Steam's limit; if Steam still answers HTTP 429, the bot honours `Retry-After` or waits 30 s doubling to a 2 min cap under a client-wide cooldown — never the old 1 s/2 s/4 s retries — and only then fails the scan. A rate-limited scan posts no half-finished digest and advances no state. You get a short channel notice, and `/rescan` retries when you're ready. Two single-point failures no longer kill a scan, though: the SteamSpy catalog is cached in the data directory for 24 hours (SteamSpy's own refresh cadence; its pages are paced at one `request=all` page per 60 seconds, but only enough pages to cover `SCAN_LIMIT` are fetched — page 0 alone at the default), reaching the end of SteamSpy's catalog — its past-the-end page answers 500/overloaded text instead of an empty page — completes the fetch with the entries collected, and a stale cache — or the catalog persisted in `state.json` — is reused when a refresh fails, still capped at `SCAN_LIMIT` games; and an app Steam returns `success:false` for in UAH is retried in USD, with an app missing in both regions skipped (logged, counted, history preserved) while the rest of the scan continues.
 - **📖 Self-documenting** — `/help` lists every command and explains the digest rules, in Discord, whenever you need it.
@@ -51,7 +51,7 @@ All commands are owner-only and reply ephemerally (only you can see the reply).
 | Command | What it does |
 |---|---|
 | `/help` | Lists all commands and explains the weekly digest and its rules |
-| `/digest [full]` | Posts a fresh digest to the configured channel now: only sales that started or deepened since the last digest, most-reviewed first, as plain Markdown lines split across messages at Discord's 2000-character limit. `full: true` removes the entry cap (normal cap: top 15; first-ever digest: 20) |
+| `/digest [full]` | Posts a fresh digest to the configured channel now: only sales that started or deepened since the last digest, most-reviewed first, as one compact rich embed split across further embeds/messages only when Discord's embed limits require it (4096-character descriptions, 6000 characters and at most 10 embeds per message; the links' automatic Steam preview cards are suppressed). `full: true` removes the entry cap (normal cap: top 15; first-ever digest: 20) |
 | `/rescan` | Retries the scan + digest after a failure such as a Steam rate limit, with the normal cap; replies ephemerally with the outcome and, on success, posts the pending digest normally |
 | `/refresh-catalog` | Refreshes the popular-games catalog (≥ 10,000 total reviews) from SteamSpy, confirms paid base games and current UAH/USD prices via the official Steam appdetails API, persists the result, and replies with how many games qualified |
 
@@ -104,7 +104,7 @@ Either way you'll need a Discord account and a private server to invite the bot 
 
 1. In the portal, open **OAuth2 → URL Generator**.
 2. Under **scopes**, select `bot` and `applications.commands`.
-3. Under **bot permissions**, select **View Channel** and **Send Messages** (sufficient for plain-text digests).
+3. Under **bot permissions**, select **View Channel**, **Send Messages**, and **Embed Links** (the digest posts as a rich embed). If the bot was already invited without Embed Links, grant that permission on its role/channel instead of re-inviting.
 4. Open the generated URL, pick your (private) server, and authorize. The URL already contains your application's client ID — just use the one Discord generates for you; don't hand-edit it.
 
 ### 3. Find your channel ID and user ID
@@ -199,9 +199,9 @@ go test -cover ./...       # coverage per package
 ./scripts/coverage.sh      # full suite + enforce the ≥80% total-coverage gate (below)
 ```
 
-**Coverage gate:** `./scripts/coverage.sh` runs the whole suite with `-count=1`, computes total statement coverage from the profile, prints it, and exits non-zero if it drops below **80%** — so a coverage regression breaks the gate instead of slipping by. (The suite currently sits at ~84–85% total; `cmd/steam-bot` wiring counts toward the total at 0%, which is why the honest total is below every library package's number.)
+**Coverage gate:** `./scripts/coverage.sh` runs the whole suite with `-count=1`, computes total statement coverage from the profile, prints it, and exits non-zero if it drops below **80%** — so a coverage regression breaks the gate instead of slipping by. (The suite currently sits at ~85% total; `cmd/steam-bot` wiring counts toward the total at 0%, which is why the honest total is below every library package's number.)
 
-Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). Failure handling is covered the same way: fake servers returning HTTP 429 (always, transiently, and mid-scan) verify the channel notice, that no partial digest posts and no state advances, that logs never leak response bodies, and that `/rescan` completes the pending digest once the fake recovers — plus the pacing itself (every appdetails call, fallbacks included, spaced by the configured interval), `Retry-After` handling and its cap, the long doubling 429 backoff, the client-wide cooldown (including concurrent callers and the terminal cooldown an immediate retry must wait out), and `APPDETAILS_MIN_INTERVAL` parsing.
+Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts (asserting the rich-embed shape, Discord's embed limits, and the suppress-link-previews payload), `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). Failure handling is covered the same way: fake servers returning HTTP 429 (always, transiently, and mid-scan) verify the channel notice, that no partial digest posts and no state advances, that logs never leak response bodies, and that `/rescan` completes the pending digest once the fake recovers — plus the pacing itself (every appdetails call, fallbacks included, spaced by the configured interval), `Retry-After` handling and its cap, the long doubling 429 backoff, the client-wide cooldown (including concurrent callers and the terminal cooldown an immediate retry must wait out), and `APPDETAILS_MIN_INTERVAL` parsing.
 
 **Opt-in live smoke test** ([`internal/livesmoke`](internal/livesmoke)): the one test that hits the real APIs, gated behind an environment flag and **skipped in the default `go test ./...` run**:
 
@@ -224,7 +224,7 @@ It fetches the first real SteamSpy catalog page, asks the real Steam appdetails 
 │   ├── steam/                 # Official Steam appdetails client (cc=ua / cc=us)
 │   ├── httpclient/            # Shared polite throttling + bounded retry/backoff
 │   ├── state/                 # JSON state file: atomic save, load on startup
-│   ├── digest/                # Pure digest rules: selection, sort/cap, format, chunk
+│   ├── digest/                # Pure digest rules: selection, sort/cap, format, embed chunking
 │   ├── pipeline/              # Shared catalog→price-scan→state pipeline (/refresh-catalog, /digest, weekly digest)
 │   ├── scheduler/             # Monday 09:00 timer: next-run maths (DST-safe) + run loop
 │   ├── livesmoke/             # Opt-in LIVE_SMOKE=1 live test (skipped by default; no production code)

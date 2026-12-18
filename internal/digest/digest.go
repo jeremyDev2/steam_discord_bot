@@ -1,7 +1,7 @@
 // Package digest holds the pure digest rules (SPEC.md §4.5–§4.6, §4.8):
 // which discounted games are new or deepened enough to report, how they
 // sort and cap, how each entry line is formatted, and how lines are
-// packed into Discord-sized messages.
+// packed into Discord-sized rich embeds split across messages.
 //
 // "Pure" means data in, data out, no I/O: the pipeline package scans
 // Steam prices and posts the result, and this package decides what
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Entry caps (SPEC.md §4.6). A normal digest shows at most the top 15
@@ -26,6 +27,16 @@ const (
 	// characters. Digest messages must never exceed it (see
 	// ChunkLines).
 	DiscordMessageLimit = 2000
+
+	// Rich-embed presentation limits (Discord embed limits). The
+	// digest is normally a single embed; only a long (full:true)
+	// digest spills into more embeds and then more messages.
+	EmbedTitle            = "Steam Sales Digest"
+	EmbedTitleContinued   = "Steam Sales Digest (continued)"
+	SteamEmbedColor       = 0x66C0F4 // Steam's light-blue accent colour
+	EmbedDescriptionLimit = 4096     // max characters in one embed's description
+	EmbedTotalLimit       = 6000     // max combined embed characters per message
+	EmbedsPerMessageLimit = 10       // max embeds attached to one message
 )
 
 // Entry is one currently discounted game, reduced to the fields a
@@ -40,6 +51,12 @@ type Entry struct {
 	DiscountPercent  int
 	UAFinalFormatted string // e.g. "249 ₴"; empty only for single-region fallback games
 	USFinalFormatted string // e.g. "$5.99"; empty only for single-region fallback games
+	// Original (pre-discount) formatted prices, shown struck
+	// through next to the bold final prices. Empty when Steam
+	// returned no initial_formatted (or only for the fallback
+	// region); the line then simply omits the struck price.
+	UAInitialFormatted string // e.g. "996 ₴"
+	USInitialFormatted string // e.g. "$19.99"
 }
 
 // Plan is one digest, fully decided before anything is posted: the
@@ -135,19 +152,22 @@ func MoreLine(leftOut int) string {
 }
 
 // FormatLine renders one entry exactly as it appears in the
-// channel: a Markdown link to the store page, the discount, and
-// Steam's formatted UAH/USD final prices. Example:
+// digest embed: a Markdown link to the store page, the emphasized
+// discount, and Steam's formatted UAH/USD prices with the current
+// price in bold and the original price struck through. Example:
 //
-//	[Game Name](https://store.steampowered.com/app/570/) — -75% — 249 ₴ / $5.99
+//	[Game Name](https://store.steampowered.com/app/570/) — **-75%** — **249 ₴** ~~996 ₴~~ / **$5.99** ~~$19.99~~
 //
 // Single-region fallback: when Steam returned no price for one
 // region (cc=ua success:false apps retried with cc=us, or the
 // reverse), that side's formatted price is empty and the line
-// shows only the price that exists — e.g. "— -65% — $3.49". A
-// price is never duplicated into the other region's slot.
+// shows only the price that exists — e.g. "— **-65%** — **$3.49**".
+// A price is never duplicated into the other region's slot. When
+// Steam returned no original price for a region, that region shows
+// just the bold current price.
 func FormatLine(e Entry) string {
-	ua := strings.TrimSpace(e.UAFinalFormatted)
-	us := strings.TrimSpace(e.USFinalFormatted)
+	ua := formatPrice(e.UAFinalFormatted, e.UAInitialFormatted)
+	us := formatPrice(e.USFinalFormatted, e.USInitialFormatted)
 	prices := ua
 	switch {
 	case ua != "" && us != "":
@@ -155,8 +175,140 @@ func FormatLine(e Entry) string {
 	case ua == "":
 		prices = us
 	}
-	return fmt.Sprintf("[%s](https://store.steampowered.com/app/%d/) — -%d%% — %s",
+	return fmt.Sprintf("[%s](https://store.steampowered.com/app/%d/) — **-%d%%** — %s",
 		SanitizeName(e.Name), e.AppID, e.DiscountPercent, prices)
+}
+
+// formatPrice renders one regional price for FormatLine: the final
+// price bold, the original struck through after it when Steam
+// reported a different original. An empty final price (single-
+// region fallback) renders nothing at all.
+func formatPrice(final, initial string) string {
+	final = cleanPrice(final)
+	if final == "" {
+		return ""
+	}
+	if initial = cleanPrice(initial); initial != "" && initial != final {
+		return "**" + final + "** ~~" + initial + "~~"
+	}
+	return "**" + final + "**"
+}
+
+// cleanPrice trims a Steam formatted price and flattens any
+// newlines, so a stray newline can never break the one-game-per-
+// line layout of the embed description.
+func cleanPrice(s string) string {
+	r := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+	return strings.TrimSpace(r.Replace(s))
+}
+
+// Embed is one rich Discord embed of a digest, in transport-neutral
+// form: the pipeline hands these to the bot.MessageSender seam,
+// whose production adapter translates them to discordgo embeds.
+// Title/Description/Footer are the fields Discord counts towards
+// its 6000-character per-message total (no author is used).
+type Embed struct {
+	Title       string
+	Description string
+	Color       int
+	Timestamp   time.Time
+	Footer      string
+}
+
+// CharCount is the number of characters Discord counts this embed
+// towards the 6000-character per-message total, in runes.
+func (e Embed) CharCount() int {
+	return runeLen(e.Title) + runeLen(e.Description) + runeLen(e.Footer)
+}
+
+func runeLen(s string) int { return len([]rune(s)) }
+
+// BuildEmbeds renders a decided Plan as rich embeds: the shown
+// entries (plus the "+N more" line when truncated) packed whole
+// into embed descriptions of at most EmbedDescriptionLimit
+// characters, never splitting a line and never dropping a deal.
+// The first embed carries EmbedTitle, continuations carry
+// EmbedTitleContinued; every embed carries the Steam accent
+// colour, the scan timestamp now, and a footer summarising how
+// many games are shown (and, when truncated, "+N more"). A plan
+// with nothing shown produces no embeds — "send nothing" stays
+// decided by len(plan.Shown) == 0, exactly as before.
+func BuildEmbeds(plan Plan, now time.Time) []Embed {
+	if len(plan.Shown) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(plan.Shown)+1)
+	for _, e := range plan.Shown {
+		lines = append(lines, FormatLine(e))
+	}
+	if plan.LeftOut > 0 {
+		lines = append(lines, MoreLine(plan.LeftOut))
+	}
+
+	descriptions := ChunkLines(lines, EmbedDescriptionLimit)
+	footer := footerText(plan)
+	embeds := make([]Embed, 0, len(descriptions))
+	for i, description := range descriptions {
+		title := EmbedTitle
+		if i > 0 {
+			title = EmbedTitleContinued
+		}
+		embeds = append(embeds, Embed{
+			Title:       title,
+			Description: description,
+			Color:       SteamEmbedColor,
+			Timestamp:   now,
+			Footer:      footer,
+		})
+	}
+	return embeds
+}
+
+// footerText summarises a plan for the embed footer: the shown
+// count, and — when the cap truncated the list — the total and
+// the "+N more" left out, e.g. "Showing 20 of 23 games • +3 more".
+func footerText(plan Plan) string {
+	shown := len(plan.Shown)
+	if plan.LeftOut > 0 {
+		return fmt.Sprintf("Showing %d of %d games • +%d more", shown, shown+plan.LeftOut, plan.LeftOut)
+	}
+	if shown == 1 {
+		return "1 game"
+	}
+	return fmt.Sprintf("%d games", shown)
+}
+
+// ChunkEmbeds groups embeds into messages respecting Discord's
+// limits: at most EmbedsPerMessageLimit embeds per message and at
+// most EmbedTotalLimit combined characters (see Embed.CharCount)
+// per message, preserving order. A single embed that on its own
+// exceeds the total limit stands alone unsplit rather than being
+// dropped — real digest embeds never do (descriptions are already
+// capped at EmbedDescriptionLimit).
+func ChunkEmbeds(embeds []Embed) [][]Embed {
+	if len(embeds) == 0 {
+		return nil
+	}
+	messages := make([][]Embed, 0, 1)
+	var current []Embed
+	currentChars := 0
+	flush := func() {
+		if len(current) == 0 {
+			return
+		}
+		messages = append(messages, current)
+		current = nil
+		currentChars = 0
+	}
+	for _, e := range embeds {
+		if len(current) > 0 && (len(current) >= EmbedsPerMessageLimit || currentChars+e.CharCount() > EmbedTotalLimit) {
+			flush()
+		}
+		current = append(current, e)
+		currentChars += e.CharCount()
+	}
+	flush()
+	return messages
 }
 
 // SanitizeName makes a display name safe to embed in Markdown link

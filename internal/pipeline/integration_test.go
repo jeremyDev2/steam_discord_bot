@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -95,8 +96,26 @@ func appDetailsBody(appID int, typ string, isFree bool, price *string) string {
 }
 
 func priceBody(initial, final int, finalFormatted string, discount int) string {
-	return fmt.Sprintf(`{"initial":%d,"final":%d,"initial_formatted":"x","final_formatted":%q,"discount_percent":%d}`,
-		initial, final, finalFormatted, discount)
+	return fmt.Sprintf(`{"initial":%d,"final":%d,"initial_formatted":%q,"final_formatted":%q,"discount_percent":%d}`,
+		initial, final, fakeInitialFormatted(initial, finalFormatted), finalFormatted, discount)
+}
+
+// fakeInitialFormatted renders the fake world's original price
+// from the initial cents amount, in the same currency shape as
+// the final price (whole hryvnia "996 ₴", or dollars "$19.99"), so
+// digest lines can show a realistic struck-through original.
+func fakeInitialFormatted(initial int, finalFormatted string) string {
+	switch {
+	case strings.HasPrefix(finalFormatted, "$"):
+		return fmt.Sprintf("$%d.%02d", initial/100, initial%100)
+	case strings.Contains(finalFormatted, "₴"):
+		if initial%100 == 0 {
+			return fmt.Sprintf("%d ₴", initial/100)
+		}
+		return fmt.Sprintf("%d.%02d ₴", initial/100, initial%100)
+	default:
+		return "x"
+	}
 }
 
 // fastHTTP builds a client with test-speed delays.

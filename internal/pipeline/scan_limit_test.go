@@ -156,8 +156,8 @@ func TestRunDigestScanLimitAppliesToPersistedCatalog(t *testing.T) {
 	assert.Equal(t, []string{"400|ua", "401|ua"}, uaCalls(prices.calls),
 		"only the first 2 persisted games are priced")
 	assert.Equal(t, []string{
-		"[Game 400](https://store.steampowered.com/app/400/) — -50% — 249 ₴ / $5.99",
-		"[Game 401](https://store.steampowered.com/app/401/) — -50% — 249 ₴ / $5.99",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **249 ₴** / **$5.99**",
+		"[Game 401](https://store.steampowered.com/app/401/) — **-50%** — **249 ₴** / **$5.99**",
 	}, sender.lines())
 	assert.Contains(t, logBuf.String(), "selected 2 of 5 catalog games (SCAN_LIMIT=2)")
 	assert.Len(t, store.Snapshot().Catalog, 2,

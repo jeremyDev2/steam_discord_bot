@@ -377,8 +377,8 @@ func TestRunDigestRegionFallbackAndSkippedPreservation(t *testing.T) {
 	assert.Equal(t, 1, result.SkippedCount)
 	assert.Equal(t, 2, result.Shown)
 	assert.Equal(t, []string{
-		"[Game 400](https://store.steampowered.com/app/400/) — -50% — 249 ₴ / $5.99",
-		"[Max Payne](https://store.steampowered.com/app/12140/) — -65% — $3.49",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **249 ₴** / **$5.99**",
+		"[Max Payne](https://store.steampowered.com/app/12140/) — **-65%** — **$3.49**",
 	}, sender.lines(), "fallback game shows only the USD price Steam returned")
 
 	snap := store.Snapshot()
@@ -411,7 +411,7 @@ func TestScheduledDigestFallsBackToPersistedCatalogOnFetchFailure(t *testing.T) 
 	assert.False(t, result.ScanFailed)
 	assert.Equal(t, 1, result.Shown)
 	assert.Equal(t, []string{
-		"[Game 400](https://store.steampowered.com/app/400/) — -50% — 249 ₴ / $5.99",
+		"[Game 400](https://store.steampowered.com/app/400/) — **-50%** — **249 ₴** / **$5.99**",
 	}, sender.lines())
 	assert.NotNil(t, store.Snapshot().LastScheduledDigestAt, "successful fallback run stamps the slot")
 }
