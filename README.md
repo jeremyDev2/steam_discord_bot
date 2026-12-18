@@ -6,7 +6,7 @@
 
 ![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)
 ![discordgo](https://img.shields.io/badge/Discord%20API-discordgo-5865F2)
-![Status](https://img.shields.io/badge/status-ticket%2004%20weekly%20scheduler-brightgreen)
+![Status](https://img.shields.io/badge/status-ticket%2005%20failure%20handling-brightgreen)
 
 </div>
 
@@ -14,7 +14,7 @@
 
 The full product and implementation specification lives in [SPEC.md](SPEC.md), and the incremental build plan in [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/).
 
-> **Current status:** Tickets 01–04 are implemented — the bot starts, validates its config, connects to Discord, registers the slash commands, answers `/help`, `/refresh-catalog` refreshes the popular paid-games catalog (SteamSpy ≥ 10,000 reviews, confirmed against Steam appdetails in UAH/USD) into the persisted `state.json`, `/digest` posts a digest of new/deepened discounts to the configured channel (top 15 normally, 20 on the first digest, no cap with `full: true`), advancing its reported-state only after the post succeeds, and the in-process scheduler now fires that same digest path automatically **every Monday at 09:00 Europe/Kyiv** (DST-correct via the IANA timezone, catalog refreshed first, and the scheduled slot persisted in `state.json` so a restart never double-posts the same week). Failure notices/`/rescan` land in ticket 05 (see [Roadmap](#-roadmap)); until then `/rescan` is a safe stub that replies ephemerally and does nothing else.
+> **Current status:** Tickets 01–05 are implemented — the bot starts, validates its config, connects to Discord, registers the slash commands, answers `/help`, `/refresh-catalog` refreshes the popular paid-games catalog (SteamSpy ≥ 10,000 reviews, confirmed against Steam appdetails in UAH/USD) into the persisted `state.json`, `/digest` posts a digest of new/deepened discounts to the configured channel (top 15 normally, 20 on the first digest, no cap with `full: true`), advancing its reported-state only after the post succeeds, and the in-process scheduler fires that same digest path automatically **every Monday at 09:00 Europe/Kyiv** (DST-correct via the IANA timezone, catalog refreshed first, and the scheduled slot persisted in `state.json` so a restart never double-posts the same week). If a scan is rate-limited by Steam (HTTP 429) or otherwise fails partway — after polite retries with exponential backoff — the bot posts a short channel notice instead of a partial digest, advances no reported-state, and `/rescan` retries the pending digest when you are ready (see [Roadmap](#-roadmap)).
 
 ---
 
@@ -52,10 +52,10 @@ All commands are owner-only and reply ephemerally (only you can see the reply).
 |---|---|---|
 | `/help` | Lists all commands and explains the weekly digest and its rules | ✅ Yes |
 | `/digest [full]` | Posts a fresh digest to the configured channel now: only sales that started or deepened since the last digest, most-reviewed first, as plain Markdown lines split across messages at Discord's 2000-character limit. `full: true` removes the entry cap (normal cap: top 15; first-ever digest: 20) | ✅ Yes |
-| `/rescan` | Retries the scan + digest after a failure such as a Steam rate limit, with the normal cap | 🚧 Stub (ticket 05) |
+| `/rescan` | Retries the scan + digest after a failure such as a Steam rate limit, with the normal cap; replies ephemerally with the outcome and, on success, posts the pending digest normally | ✅ Yes |
 | `/refresh-catalog` | Refreshes the popular-games catalog (≥ 10,000 total reviews) from SteamSpy, confirms paid base games and current UAH/USD prices via the official Steam appdetails API, persists the result, and replies with how many games qualified | ✅ Yes |
 
-> “Stub” means the command is registered and described, but currently only replies that it isn't available yet — it performs no scans and posts nothing. (`/rescan` is the only remaining stub.)
+> When a scan fails, the digest commands (`/digest`, `/rescan`) and the weekly scheduled digest post a short notice to the configured channel instead of a digest — `Steam has scan rate-limits, we need to wait some time. Try /rescan later.` for HTTP 429 rate limits, `Steam scan failed. Try /rescan later.` otherwise — and advance no reported-state, so nothing is lost for the next successful scan.
 
 ---
 
@@ -138,7 +138,7 @@ go vet ./...         # static checks
 go test -cover ./... # coverage per package
 ```
 
-Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). An opt-in live smoke test against the real Steam/Discord APIs arrives with ticket 06.
+Tests use [Testify](https://github.com/stretchr/testify) (`require` for setup assertions, `assert` for observations) and run against fakes — a recording responder instead of Discord, a fake Discord API for command registration, a recording channel sender for digest posts, `httptest` fake SteamSpy/Steam servers for the catalog-to-state pipeline, and a fake clock + hand-fired timer for the weekly scheduler (next-Monday calculation, DST boundaries, and restart idempotency included). Failure handling is covered the same way: fake servers returning HTTP 429 (always, transiently, and mid-scan) verify the channel notice, that no partial digest posts and no state advances, that logs never leak response bodies, and that `/rescan` completes the pending digest once the fake recovers. An opt-in live smoke test against the real Steam/Discord APIs arrives with ticket 06.
 
 ---
 
@@ -177,7 +177,7 @@ The bot is built ticket by ticket, each one a runnable slice:
 | 02 | Popular catalog (SteamSpy), price scan (Steam appdetails), `/refresh-catalog` | ✅ Done |
 | 03 | Digest engine and `/digest` (selection, sorting, caps, formatting, chunking) | ✅ Done |
 | 04 | Weekly scheduler — automatic Monday 09:00 Europe/Kyiv digest | ✅ Done |
-| 05 | Failure handling, rate-limit notice, and `/rescan` | ⏳ Planned |
+| 05 | Failure handling, rate-limit notice, and `/rescan` | ✅ Done |
 | 06 | Docker deployment, docs, live smoke test, coverage gate | ⏳ Planned |
 
 Ticket details: [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issues/). The end state targets Docker Compose on an Oracle Cloud Always Free VM — see [SPEC.md §7.3–7.4](SPEC.md#73-local-development-and-deployment-concise).
@@ -186,6 +186,6 @@ Ticket details: [.scratch/steam-sales-bot/issues/](.scratch/steam-sales-bot/issu
 
 ## 📄 License & Status
 
-- **Status:** Personal project, in active development from the ticket plan above. Tickets 01–04 are in: config, connection, registration, authorisation, `/help`, the SteamSpy catalog + Steam price scan pipeline, persisted state, the `/digest` posting path, and the automatic Monday 09:00 Europe/Kyiv scheduler all work end to end.
+- **Status:** Personal project, in active development from the ticket plan above. Tickets 01–05 are in: config, connection, registration, authorisation, `/help`, the SteamSpy catalog + Steam price scan pipeline, persisted state, the `/digest` posting path, the automatic Monday 09:00 Europe/Kyiv scheduler, and all-or-nothing failure handling with rate-limit/scan-failed channel notices and `/rescan` all work end to end.
 - **License:** No license file yet — add one before any public release. Until then, treat the code as all-rights-reserved and ask before reusing it.
 - **Spec:** [SPEC.md](SPEC.md) is the source of truth for behavior; where code and spec disagree, the spec wins (or the deviation is recorded in the PR).

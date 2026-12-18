@@ -10,6 +10,7 @@ import (
 	"github.com/jeremyDev2/steam_discord_bot/internal/bot"
 	"github.com/jeremyDev2/steam_discord_bot/internal/catalog"
 	"github.com/jeremyDev2/steam_discord_bot/internal/digest"
+	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 	"github.com/jeremyDev2/steam_discord_bot/internal/state"
 )
 
@@ -51,6 +52,18 @@ type DigestResult struct {
 	// restart guard. It is only ever true together with
 	// Scheduled, and Shown/MessagesSent stay zero then.
 	AlreadyRan bool
+	// ScanFailed reports that the catalog fetch or the price scan
+	// itself failed (after the HTTP clients' retries). No digest
+	// was posted and no state advanced; exactly one failure notice
+	// (RateLimitNotice or ScanFailedNotice, see failure.go) was
+	// attempted in the channel. It is false for failures to post
+	// the digest or to persist state, which are not scan failures.
+	// Handlers word their ephemeral reply from this flag.
+	ScanFailed bool
+	// RateLimited reports that the scan failure was a classifiable
+	// HTTP 429 (httpclient.ErrRateLimited): Steam rate-limited the
+	// scan. Only ever true together with ScanFailed.
+	RateLimited bool
 }
 
 // RunDigest scans the catalog for current discounts, selects the
@@ -67,6 +80,14 @@ type DigestResult struct {
 // reused; only when none exists yet is SteamSpy fetched first.
 // The scan runs under the same mutex as RefreshCatalog, so a
 // digest and a refresh can never overlap.
+//
+// Failure handling (SPEC.md §4.10): if the catalog fetch or the
+// price scan fails after the HTTP clients' retries, exactly one
+// short notice is posted to the channel instead of a digest —
+// the rate-limit wording for HTTP 429, a generic scan-failed
+// wording otherwise (see failure.go) — and no state advances. A
+// /rescan (or the next /digest or scheduled run) recomputes the
+// same pending digest once Steam recovers.
 func (s *Service) RunDigest(ctx context.Context, full bool, sender bot.MessageSender, channelID string) (DigestResult, error) {
 	return s.runDigest(ctx, digestRunOptions{full: full, sender: sender, channelID: channelID})
 }
@@ -172,17 +193,39 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 		}
 		popular, err := s.catalog.FetchPopularCatalog(ctx)
 		if err != nil {
+			// A failed catalog fetch aborts the digest like a
+			// failed scan (SPEC.md §4.3/§4.10): channel notice,
+			// no state advance, any persisted catalog untouched
+			// on disk (we have not replaced anything yet).
+			var wrapped error
 			if scheduled {
-				return DigestResult{}, fmt.Errorf("scheduled digest: fetch SteamSpy catalog: %w", err)
+				wrapped = fmt.Errorf("scheduled digest: fetch SteamSpy catalog: %w", err)
+			} else {
+				wrapped = fmt.Errorf("digest: fetch SteamSpy catalog: %w", err)
 			}
-			return DigestResult{}, fmt.Errorf("digest: fetch SteamSpy catalog: %w", err)
+			s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
+			return DigestResult{
+				First: isFirst, Full: opts.full,
+				Scheduled: scheduled, ScheduledFor: opts.scheduledFor,
+				ScanFailed: true, RateLimited: httpclient.IsRateLimited(err),
+			}, wrapped
 		}
 		games = popular
 	}
 
 	scanned, err := s.scanPrices(ctx, games)
 	if err != nil {
-		return DigestResult{}, fmt.Errorf("digest: %w", err)
+		// All-or-nothing (SPEC.md §4.4/§4.10): scanPrices already
+		// discarded any partial result, so here we post the
+		// channel notice and return without touching state. The
+		// whole pending digest is recomputed by the next run.
+		wrapped := fmt.Errorf("digest: %w", err)
+		s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
+		return DigestResult{
+			First: isFirst, Full: opts.full,
+			Scheduled: scheduled, ScheduledFor: opts.scheduledFor,
+			ScanFailed: true, RateLimited: httpclient.IsRateLimited(err),
+		}, wrapped
 	}
 
 	// Convert discounted games to digest entries. scanPrices
@@ -195,7 +238,18 @@ func (s *Service) runDigest(ctx context.Context, opts digestRunOptions) (DigestR
 			continue
 		}
 		if g.UAPrice == nil || g.USPrice == nil {
-			return DigestResult{}, fmt.Errorf("digest: app %d is discounted but missing a UA/USD price", g.Game.AppID)
+			// scanPrices guarantees both prices for a discounted
+			// game, so reaching this means the scan result is
+			// internally inconsistent: treat it as a failed scan
+			// (notice, no state advance) rather than posting a
+			// half-formed digest.
+			wrapped := fmt.Errorf("digest: app %d is discounted but missing a UA/USD price", g.Game.AppID)
+			s.postScanFailureNotice(opts.sender, opts.channelID, wrapped)
+			return DigestResult{
+				First: isFirst, Full: opts.full,
+				Scheduled: scheduled, ScheduledFor: opts.scheduledFor,
+				ScanFailed: true,
+			}, wrapped
 		}
 		entries = append(entries, digest.Entry{
 			AppID:            g.Game.AppID,
@@ -325,25 +379,89 @@ func nextReportedRecords(prev map[int]int, scanned []ScannedGame, shown []digest
 func (s *Service) DigestHandler(sender bot.MessageSender, channelID string) bot.Handler {
 	return func(ctx context.Context, req bot.Request) (string, error) {
 		result, err := s.RunDigest(ctx, req.Full, sender, channelID)
-		if errors.Is(err, ErrAlreadyRunning) {
-			s.logger.Info("digest requested while a scan is already running")
-			return "A scan is already in progress. Try again in a moment.", nil
-		}
-		if err != nil {
-			s.logger.Error("digest failed", "error", err)
-			if result.Posted {
-				// The digest reached the channel but the state
-				// could not be saved: say so honestly instead
-				// of claiming nothing was posted.
-				return fmt.Sprintf("Digest sent: %s, but saving the updated state failed — the same digest may repeat next time.", gamesWord(result.Shown)), nil
-			}
-			return "Digest failed. Please try again later.", nil
-		}
-		if result.Shown == 0 {
-			return "No new discounts.", nil
-		}
-		return fmt.Sprintf("Digest sent: %s.", gamesWord(result.Shown)), nil
+		return s.digestCommandReply("digest", result, err), nil
 	}
+}
+
+// RescanHandler adapts RunDigest to bot.Handler for /rescan
+// (ticket 05), so main can slot it in with
+// b.Register("rescan", ...).
+//
+// /rescan is the recovery path after a scan-failure notice: it
+// retries the failed scan with the normal rules (normal cap, no
+// `full` option — /rescan takes none) and, on success, completes
+// the pending digest flow exactly like /digest: the digest posts
+// to the channel and only then does per-game state advance. No
+// separate "pending digest" record is needed to make that work —
+// a failed scan deliberately advanced nothing, so simply running
+// the digest again recomputes and posts the same pending entries.
+// The persisted catalog is reused, refreshing it first only when
+// none exists yet, again exactly like /digest (SPEC.md §4.3).
+//
+// Owner-only enforcement happens in bot.Dispatch before this
+// handler ever runs, the reply is ephemeral (deferred reply for
+// slow commands, see the bot package), and its wording mirrors
+// /digest's outcomes via digestCommandReply, with rescan-specific
+// failure sentences.
+func (s *Service) RescanHandler(sender bot.MessageSender, channelID string) bot.Handler {
+	return func(ctx context.Context, _ bot.Request) (string, error) {
+		result, err := s.RunDigest(ctx, false, sender, channelID)
+		return s.digestCommandReply("rescan", result, err), nil
+	}
+}
+
+// digestCommandReply words the ephemeral reply for /digest and
+// /rescan from a shared digest run's result. command is "digest"
+// or "rescan" and only changes the failure sentences (and log
+// lines); the success sentences are identical so a successful
+// /rescan reads exactly like a successful /digest. Errors are
+// logged with context but never interpolated into the reply: the
+// fixed sentences below are the only text Discord sees, so an
+// error string cannot leak internals (or a secret) into the
+// channel or the ephemeral reply.
+func (s *Service) digestCommandReply(command string, result DigestResult, err error) string {
+	if errors.Is(err, ErrAlreadyRunning) {
+		s.logger.Info("digest command requested while a scan is already running", "command", command)
+		return "A scan is already in progress. Try again in a moment."
+	}
+	if err != nil {
+		if result.Posted {
+			// The digest reached the channel but the state
+			// could not be saved: say so honestly instead
+			// of claiming nothing was posted.
+			s.logger.Error("digest posted but saving state failed",
+				"command", command, "shown", result.Shown, "error", err)
+			return fmt.Sprintf("Digest sent: %s, but saving the updated state failed — the same digest may repeat next time.", gamesWord(result.Shown))
+		}
+		if result.ScanFailed {
+			// runDigest has already posted the matching channel
+			// notice; the ephemeral reply points at it and at
+			// /rescan as the retry. Logged with the rate-limit
+			// classification so `docker compose logs` shows a
+			// clear "steam rate-limited the scan" story.
+			s.logger.Error("digest scan failed", "command", command,
+				"rate_limited", result.RateLimited, "error", err)
+			switch {
+			case result.RateLimited && command == "rescan":
+				return "Rescan failed: Steam is still rate-limiting the scan — see the channel notice, try /rescan later."
+			case result.RateLimited:
+				return "Scan failed: Steam rate-limited the scan — see the channel notice, try /rescan later."
+			case command == "rescan":
+				return "Rescan failed — see the channel notice, try /rescan later."
+			default:
+				return "Scan failed — see the channel notice, try /rescan later."
+			}
+		}
+		s.logger.Error("digest failed", "command", command, "error", err)
+		if command == "rescan" {
+			return "Rescan failed. Please try again later."
+		}
+		return "Digest failed. Please try again later."
+	}
+	if result.Shown == 0 {
+		return "No new discounts."
+	}
+	return fmt.Sprintf("Digest sent: %s.", gamesWord(result.Shown))
 }
 
 // gamesWord renders a count the way the reply sentences need it —

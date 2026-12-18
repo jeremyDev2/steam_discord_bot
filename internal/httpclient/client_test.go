@@ -83,6 +83,37 @@ func TestGetJSONGivesUpAfterBoundedRetries(t *testing.T) {
 	assert.Equal(t, int32(3), calls.Load(), "1 initial attempt + 2 retries")
 }
 
+// An exhausted 429 stays classifiable as ErrRateLimited through
+// the "failed after N attempt(s)" wrap, while other statuses
+// (503 here) do not — the pipeline picks its channel-notice
+// wording (rate-limit vs generic scan-failed) from exactly this.
+func TestGetJSONRateLimitedErrorIsClassifiable(t *testing.T) {
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer limited.Close()
+
+	c := fastClient(limited.URL)
+	c.MaxRetries = 1
+	err := c.GetJSON(context.Background(), "/limited", nil, &struct{}{})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, httpclient.ErrRateLimited)
+	assert.True(t, httpclient.IsRateLimited(err))
+	assert.Contains(t, err.Error(), "429")
+
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+
+	c = fastClient(down.URL)
+	c.MaxRetries = 1
+	err = c.GetJSON(context.Background(), "/down", nil, &struct{}{})
+	require.Error(t, err)
+	assert.False(t, httpclient.IsRateLimited(err))
+	assert.NotErrorIs(t, err, httpclient.ErrRateLimited)
+}
+
 func TestGetJSONDoesNotRetry4xx(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

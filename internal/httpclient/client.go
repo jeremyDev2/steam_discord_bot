@@ -14,6 +14,7 @@ package httpclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -45,6 +46,20 @@ const (
 // fallbackHTTP is used when a Client is built as a struct literal
 // with HTTP left nil. It is never mutated after creation.
 var fallbackHTTP = &http.Client{Timeout: DefaultTimeout}
+
+// ErrRateLimited marks a failure caused by HTTP 429 (Too Many
+// Requests) after all retries were exhausted. Callers wrap it with
+// %w at every layer, so errors.Is / IsRateLimited still recognise
+// it at the pipeline level — that classification is what lets a
+// scan-failure notice say "rate-limited" instead of a generic
+// "scan failed" (SPEC.md §4.10). It deliberately carries no
+// server-response body or headers: those are discarded on a
+// non-200 status, so nothing a server puts in a 429 body can leak
+// into logs, channel notices, or ephemeral replies.
+var ErrRateLimited = errors.New("rate limited (HTTP 429)")
+
+// IsRateLimited reports whether err is (or wraps) ErrRateLimited.
+func IsRateLimited(err error) bool { return errors.Is(err, ErrRateLimited) }
 
 // Client performs throttled, retrying GET requests against one base
 // URL and decodes JSON responses.
@@ -142,7 +157,11 @@ func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out
 			status := resp.StatusCode
 			retryAfter, hasRetryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 			discardAndClose(resp)
-			lastErr = fmt.Errorf("GET %s: unexpected HTTP status %d", path, status)
+			if status == http.StatusTooManyRequests {
+				lastErr = fmt.Errorf("GET %s: unexpected HTTP status %d: %w", path, status, ErrRateLimited)
+			} else {
+				lastErr = fmt.Errorf("GET %s: unexpected HTTP status %d", path, status)
+			}
 			if !isRetryableStatus(status) {
 				return lastErr
 			}
@@ -252,7 +271,8 @@ func (c *Client) logRetry(path string, nextAttempt int, err error, delay time.Du
 		return
 	}
 	c.Logger.Warn("retrying HTTP request",
-		"path", path, "next_attempt", nextAttempt, "delay", delay, "error", err)
+		"path", path, "next_attempt", nextAttempt, "delay", delay,
+		"rate_limited", IsRateLimited(err), "error", err)
 }
 
 // ParseRetryAfter parses a Retry-After header value, which is either

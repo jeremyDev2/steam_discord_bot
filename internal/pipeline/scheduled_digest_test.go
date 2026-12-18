@@ -172,7 +172,9 @@ func TestScheduledDigestNextWeekRunsAndEmptyWeekStamps(t *testing.T) {
 }
 
 // A failed scheduled scan stamps nothing and touches no state,
-// so the same slot can be retried after Steam recovers.
+// so the same slot can be retried after Steam recovers. The only
+// channel message is the scan-failed notice (ticket 05) — never a
+// partial digest.
 func TestScheduledDigestFailureDoesNotStampSlot(t *testing.T) {
 	specs := []digestGameSpec{discountedSpec(400, 30_000, 50)}
 	store, path := seedStore(t, scheduledSeed(specs))
@@ -185,7 +187,10 @@ func TestScheduledDigestFailureDoesNotStampSlot(t *testing.T) {
 	sender := &fakeSender{}
 	_, err := svc.RunScheduledDigest(context.Background(), slot, sender, testChannelID)
 	require.Error(t, err)
-	assert.Empty(t, sender.sent(), "no partial digest on a failed scan")
+	require.Len(t, sender.sent(), 1, "a failed scheduled scan posts its notice, not a digest")
+	assert.Equal(t, pipeline.ScanFailedNotice, sender.sent()[0].content)
+	assert.Equal(t, []string{pipeline.ScanFailedNotice}, sender.lines(),
+		"no partial digest on a failed scan")
 	assert.Equal(t, before, stateBytes(t, path),
 		"a failed scheduled run must not touch state.json (slot stays unstamped)")
 	assert.Nil(t, store.Snapshot().LastScheduledDigestAt, "failed run stamps nothing")

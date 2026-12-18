@@ -13,6 +13,7 @@ import (
 
 	"github.com/jeremyDev2/steam_discord_bot/internal/bot"
 	"github.com/jeremyDev2/steam_discord_bot/internal/catalog"
+	"github.com/jeremyDev2/steam_discord_bot/internal/httpclient"
 	"github.com/jeremyDev2/steam_discord_bot/internal/pipeline"
 	"github.com/jeremyDev2/steam_discord_bot/internal/state"
 	"github.com/jeremyDev2/steam_discord_bot/internal/steam"
@@ -181,6 +182,16 @@ func TestRefreshHandlerFailureReplyHidesInternals(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Catalog refresh failed. Please try again later.", reply)
 	assert.NotContains(t, reply, "hunter2")
+}
+
+func TestRefreshHandlerRateLimitedReplyHidesInternals(t *testing.T) {
+	cat := &stubCatalog{err: fmt.Errorf("fetch SteamSpy page 0: %w", httpclient.ErrRateLimited)}
+	store, _ := newStore(t, nil)
+	svc := pipeline.New(cat, &stubPrices{}, store, discardLogger())
+
+	reply, err := svc.RefreshCatalogHandler()(context.Background(), bot.Request{})
+	require.NoError(t, err)
+	assert.Equal(t, "Catalog refresh failed: rate-limited — please try again later.", reply)
 }
 
 func TestRefreshCatalogRequiresDependencies(t *testing.T) {
