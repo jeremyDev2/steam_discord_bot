@@ -4,9 +4,9 @@
 // UAH/USD prices, and persist the result.
 //
 // /refresh-catalog drives it today. /digest, /rescan and the
-// weekly scheduler (later tickets) drive the same ScanPrices step
-// and the same Store, so there is exactly one definition of
-// "qualified" and one place where state is allowed to advance.
+// weekly scheduler drive the same ScanPrices step and the same
+// Store, so there is exactly one definition of "qualified" and
+// one place where state is allowed to advance.
 //
 // Failure posture is all-or-nothing: any fetch that fails after
 // retries aborts the whole refresh and the persisted state is left
@@ -75,8 +75,8 @@ type RefreshResult struct {
 
 // Service runs the pipeline against a Store. The scan mutex is
 // shared by every caller that goes through RefreshCatalog, which
-// is what enforces "one scan at a time" across commands (and, in
-// later tickets, the scheduler).
+// is what enforces "one scan at a time" across commands and the
+// scheduler.
 type Service struct {
 	catalog CatalogSource
 	steam   PriceSource
@@ -163,8 +163,8 @@ func (s *Service) RefreshCatalog(ctx context.Context) (RefreshResult, error) {
 
 // ScanPrices fetches appdetails for every game and returns the
 // qualified paid base games with their prices. It is the shared
-// scan step: RefreshCatalog uses it, and the digest/scheduler
-// tickets reuse it unchanged. It does not lock or touch state;
+// scan step: RefreshCatalog and both digest flavours reuse it
+// unchanged. It does not lock or touch state;
 // callers that need the one-scan-at-a-time guarantee should go
 // through a guarded entry point such as RefreshCatalog.
 //

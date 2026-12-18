@@ -1,6 +1,7 @@
 // Package state persists the bot's single JSON state file
 // (SPEC.md §4.7): the popular-games catalog plus, per app, the last
-// discount percent the bot actually reported in a digest.
+// discount percent the bot actually reported in a digest, plus the
+// scheduled slot of the last completed automatic weekly digest.
 //
 // One file, no database — simple and inspectable for a
 // single-instance bot. Writes are atomic (temp file in the same
@@ -43,8 +44,19 @@ type State struct {
 	LastReportedDiscountPercent map[int]int `json:"last_reported_discount_percent"`
 	// HasCompletedFirstDigest flips true forever after the first
 	// successful digest (which uses the larger first-run cap).
-	HasCompletedFirstDigest bool      `json:"has_completed_first_digest"`
-	UpdatedAt               time.Time `json:"updated_at"`
+	HasCompletedFirstDigest bool `json:"has_completed_first_digest"`
+	// LastScheduledDigestAt is the instant the most recent
+	// automatic (scheduled) Monday 09:00 digest was scheduled
+	// for, stamped only after that digest posted successfully.
+	// The scheduler/pipeline compare it against a slot before
+	// running, so restarting the bot can never double-post the
+	// same scheduled digest. Nil means no scheduled digest has
+	// completed yet; a pointer (with omitempty) is used so that
+	// "never" is absent from state.json rather than a zero
+	// "0001-01-01" timestamp, and pre-scheduler files load as
+	// nil. Manual /digest runs never touch it.
+	LastScheduledDigestAt *time.Time `json:"last_scheduled_digest_at,omitempty"`
+	UpdatedAt             time.Time  `json:"updated_at"`
 }
 
 // EmptyState returns the first-run state: version set, empty
@@ -58,9 +70,9 @@ func EmptyState() State {
 	}
 }
 
-// Clone returns a deep copy: catalog slice and record map are
-// copied so callers can mutate the copy without touching the
-// original (or vice versa).
+// Clone returns a deep copy: catalog slice, record map and the
+// scheduled-slot pointer are copied so callers can mutate the
+// copy without touching the original (or vice versa).
 func (s State) Clone() State {
 	out := s
 	out.Catalog = make([]catalog.Game, len(s.Catalog))
@@ -68,6 +80,10 @@ func (s State) Clone() State {
 	out.LastReportedDiscountPercent = make(map[int]int, len(s.LastReportedDiscountPercent))
 	for appID, pct := range s.LastReportedDiscountPercent {
 		out.LastReportedDiscountPercent[appID] = pct
+	}
+	if s.LastScheduledDigestAt != nil {
+		stamp := *s.LastScheduledDigestAt
+		out.LastScheduledDigestAt = &stamp
 	}
 	out.normalize()
 	return out
